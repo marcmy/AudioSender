@@ -1,3 +1,7 @@
 [env]
 CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "cmake/msvc-release.cmake", relative = true }
 CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc = { value = "cmake/msvc-release.cmake", relative = true }
+
+# Without this the program needs the Visual C++ runtime, which not every PC has.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -9,6 +9,7 @@ use audio_sender::audio::playout::{playout, PlayoutShared, RingWriter};
 use audio_sender::audio::types::FrameDuration;
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::*;
+use audio_sender::platform::thread::{raise_priority, Priority};
 use audio_sender::receiver::{Receiver, ReceiverSettings, ReceiverStatus, Source};
 use audio_sender::sender::{Sender, SenderOptions, SenderSettings};
 use audio_sender::time::now_us;
@@ -19,6 +20,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // ---- Fake devices ---------------------------------------------------------------------------
+
+/// Real sound devices call back on time. macOS wakes threads of normal priority late on purpose.
+fn device_priority() -> Option<Priority> {
+    std::env::var_os("DIAGNOSE_NORMAL").is_none().then(raise_priority)
+}
 
 /// Delivers 10 ms of a 440 Hz tone every 10 ms, like Windows does.
 #[derive(Default)]
@@ -115,6 +121,7 @@ impl OutputBackend for Speaker {
         let (peak, break_it, freeze_it) =
             (self.peak.clone(), self.break_it.clone(), self.freeze_it.clone());
         thread::spawn(move || {
+            let _priority = device_priority();
             let mut next = Instant::now();
             let mut buf = [0f32; 480];
             while !stopped.load(SeqCst) {
@@ -458,6 +465,7 @@ impl OutputBackend for ClickDetector {
         let stop = Arc::new(AtomicBool::new(false));
         let (stopped, heard) = (stop.clone(), self.0.clone());
         thread::spawn(move || {
+            let _priority = device_priority();
             let mut next = Instant::now();
             let mut buf = [0f32; 480];
             let mut last = 0;

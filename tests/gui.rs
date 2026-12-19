@@ -6,6 +6,7 @@ use audio_sender::network::protocol::Codec;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Settings as last saved. Tests share it, so each one holds `TURN` while it runs.
 static SAVED: Mutex<Option<Config>> = Mutex::new(None);
@@ -74,7 +75,13 @@ fn start_and_stop() {
     h.get_by_label("Ready");
     click(&mut h, "▶ START");
     h.get_by_label("⏹ STOP");
-    h.get_by_label("Connecting to 127.0.0.1…");
+    // Shown once the network thread has looked up the address.
+    let start = Instant::now();
+    while h.query_by_label("Connecting to 127.0.0.1…").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5), "still not connecting");
+        std::thread::sleep(Duration::from_millis(10));
+        h.step();
+    }
     click(&mut h, "⏹ STOP");
     h.get_by_label("Ready");
 }
