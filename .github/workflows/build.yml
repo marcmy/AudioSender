@@ -29,7 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
       - run: cargo build --locked --release
       - name: Package
         shell: pwsh
@@ -70,19 +70,7 @@ jobs:
           name: AudioSender-macos-${{ matrix.arch }}
           path: dist/*.dmg
           if-no-files-found: error
-      # TEMPORARY: finds out why the end-to-end tests fail on macOS.
-      - name: Diagnose
-        continue-on-error: true
-        run: |
-          cargo run --release --locked --example wakeups
-          cargo test --locked --no-run
-          for n in 1 2; do
-            echo "=== NORMAL parallel $n"; DIAGNOSE_NORMAL=1 cargo test --locked --test end_to_end -- --nocapture || true
-            echo "=== RAISED parallel $n"; cargo test --locked --test end_to_end -- --nocapture || true
-          done
-          echo "=== NORMAL serial"; DIAGNOSE_NORMAL=1 cargo test --locked --test end_to_end -- --nocapture --test-threads=1 || true
-          echo "=== RAISED serial"; cargo test --locked --test end_to_end -- --nocapture --test-threads=1 || true
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
 
   # Not released yet; keeps the platform layer honest until Linux support is added.
   linux:
@@ -94,7 +82,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
 
   release:
     name: Release

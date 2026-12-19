@@ -9,7 +9,6 @@ use audio_sender::audio::playout::{playout, PlayoutShared, RingWriter};
 use audio_sender::audio::types::FrameDuration;
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::*;
-use audio_sender::platform::thread::{raise_priority, Priority};
 use audio_sender::receiver::{Receiver, ReceiverSettings, ReceiverStatus, Source};
 use audio_sender::sender::{Sender, SenderOptions, SenderSettings};
 use audio_sender::time::now_us;
@@ -20,11 +19,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // ---- Fake devices ---------------------------------------------------------------------------
-
-/// Real sound devices call back on time. macOS wakes threads of normal priority late on purpose.
-fn device_priority() -> Option<Priority> {
-    std::env::var_os("DIAGNOSE_NORMAL").is_none().then(raise_priority)
-}
 
 /// Delivers 10 ms of a 440 Hz tone every 10 ms, like Windows does.
 #[derive(Default)]
@@ -121,7 +115,6 @@ impl OutputBackend for Speaker {
         let (peak, break_it, freeze_it) =
             (self.peak.clone(), self.break_it.clone(), self.freeze_it.clone());
         thread::spawn(move || {
-            let _priority = device_priority();
             let mut next = Instant::now();
             let mut buf = [0f32; 480];
             while !stopped.load(SeqCst) {
@@ -414,6 +407,13 @@ fn old_sender_is_played() {
 
 // ---- Is the displayed latency true? -----------------------------------------------------------
 
+/// Punctual like real sound hardware. Timers are too imprecise for this test on some systems.
+fn wait_until(time: Instant) {
+    while Instant::now() < time {
+        thread::yield_now();
+    }
+}
+
 /// Silence with a click every half second, handed over at recorded moments.
 struct Clicks(Arc<Mutex<Vec<u64>>>);
 
@@ -435,7 +435,7 @@ impl CaptureBackend for Clicks {
 impl CaptureSource for ClickSource {
     fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32])) -> Result<Capture> {
         self.next += Duration::from_millis(10);
-        thread::sleep(self.next.saturating_duration_since(Instant::now()));
+        wait_until(self.next);
         let mut block = [0f32; 960];
         self.blocks += 1;
         if self.blocks % 50 == 0 {
@@ -448,8 +448,9 @@ impl CaptureSource for ClickSource {
     }
 }
 
-/// Notes when a click reaches the output: callback time plus position within the callback.
-struct ClickDetector(Arc<Mutex<Vec<u64>>>);
+/// Notes when a click reaches the output (callback time plus position within the callback) and
+/// the latency in milliseconds displayed at that moment.
+struct ClickDetector(Arc<Mutex<Vec<(u64, f32)>>>);
 
 impl OutputBackend for ClickDetector {
     fn devices(&self) -> Result<Vec<String>> {
@@ -461,23 +462,24 @@ impl OutputBackend for ClickDetector {
         _buffer_frames: Option<u32>,
         shared: Arc<PlayoutShared>,
     ) -> Result<(RingWriter, OpenOutput)> {
-        let (writer, mut out) = playout(shared, 48_000);
+        let (writer, mut out) = playout(shared.clone(), 48_000);
         let stop = Arc::new(AtomicBool::new(false));
         let (stopped, heard) = (stop.clone(), self.0.clone());
         thread::spawn(move || {
-            let _priority = device_priority();
             let mut next = Instant::now();
             let mut buf = [0f32; 480];
             let mut last = 0;
             while !stopped.load(SeqCst) {
                 next += Duration::from_millis(5);
-                thread::sleep(next.saturating_duration_since(Instant::now()));
+                wait_until(next);
                 let now = now_us();
                 out.render(&mut buf, 2, now, 0);
                 if let Some(i) = buf.iter().position(|s| *s > 0.3) {
                     let at = now + (i / 2) as u64 * 1_000_000 / 48_000;
                     if at > last + 100_000 {
-                        heard.lock().unwrap().push(at);
+                        if let Some(shown) = shared.stats().software_latency_ms {
+                            heard.lock().unwrap().push((at, shown));
+                        }
                         last = at;
                     }
                 }
@@ -488,41 +490,49 @@ impl OutputBackend for ClickDetector {
     }
 }
 
-/// Median time from handing over a click to hearing it, and the latency reported meanwhile.
-fn measure_clicks(codec: Codec) -> (f32, f32) {
+/// Median time from handing over a click to hearing it, and by how much the display was off.
+/// Each click is compared with the reading at that moment, as latency changes when the computer
+/// running the test stalls. Also returns how much those differences scatter.
+fn measure_clicks(codec: Codec) -> (f32, f32, f32) {
     let (sent, heard) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
     let options =
         SenderOptions { name: "t".into(), bind: "127.0.0.1:0".parse().unwrap(), announce: false };
     let sender = Sender::start(options, sender_settings(), Arc::new(Clicks(sent.clone()))).unwrap();
-    let receiver = Receiver::start(
+    let _receiver = Receiver::start(
         Source::Address(sender.local_addr().to_string()),
         ReceiverSettings { codec: Some(codec), ..receiver_settings() },
         Arc::new(ClickDetector(heard.clone())),
     )
     .unwrap();
-    let mut reported = vec![];
-    for _ in 0..60 {
-        thread::sleep(Duration::from_millis(100));
-        reported.extend(receiver.status().playout.software_latency_ms);
-    }
+    thread::sleep(Duration::from_secs(6));
     let sent = sent.lock().unwrap();
-    let mut actual: Vec<f32> = (heard.lock().unwrap().iter())
-        .filter_map(|h| sent.iter().rev().find(|s| *s < h).map(|s| (h - s) as f32 / 1000.0))
-        .collect();
+    let (mut actual, mut errors) = (vec![], vec![]);
+    for (at, shown) in heard.lock().unwrap().iter() {
+        if let Some(sent) = sent.iter().rev().find(|s| *s < at) {
+            let took = (at - sent) as f32 / 1000.0;
+            actual.push(took);
+            errors.push(shown - took);
+        }
+    }
     assert!(actual.len() >= 6, "only {} clicks heard", actual.len());
     let median = |v: &mut Vec<f32>| {
         v.sort_by(f32::total_cmp);
         v[v.len() / 2]
     };
-    (median(&mut actual), median(&mut reported))
+    let error = median(&mut errors);
+    let mut scatter = errors.iter().map(|e| (e - error).abs()).collect();
+    (median(&mut actual), error, median(&mut scatter))
 }
 
 #[test]
 fn reported_latency_matches_an_independent_measurement() {
     for codec in [Codec::Pcm16, Codec::Opus] {
-        let (actual, reported) = measure_clicks(codec);
-        println!("{codec:?}: click took {actual:.1} ms, reported {reported:.1} ms");
-        assert!((actual - reported).abs() < 2.0, "{codec:?}: {actual} but reported {reported}");
+        let (actual, error, scatter) = measure_clicks(codec);
+        let result =
+            format!("clicks took {actual:.1} ms, display off by {error:.1} ± {scatter:.1} ms");
+        println!("{codec:?}: {result}");
+        // Nearly no scatter on a desktop, so this is strict there.
+        assert!(error.abs() < 1.5 + scatter, "{codec:?}: {result}");
     }
 }
 
@@ -591,6 +601,19 @@ impl BadNetwork {
     }
 }
 
+/// Sleeps for `time` and counts how often this computer woke us more than 20 ms late. No buffer
+/// of a sensible size hides that, so tests must not blame the program for it. The devices above
+/// run on timers, which are typically 10 ms and often 40 ms late on GitHub's macOS machines.
+fn sleep_counting_stalls(time: Duration) -> u32 {
+    let (end, mut stalls) = (Instant::now() + time, 0);
+    while Instant::now() < end {
+        let next = Instant::now() + Duration::from_millis(5);
+        thread::sleep(Duration::from_millis(5));
+        stalls += (next.elapsed() > Duration::from_millis(20)) as u32;
+    }
+    stalls
+}
+
 #[test]
 fn loss_duplicates_and_reordering_are_absorbed() {
     let (tone, speaker) = (Arc::new(Tone::default()), Arc::new(Speaker::default()));
@@ -600,11 +623,11 @@ fn loss_duplicates_and_reordering_are_absorbed() {
     wait_for("sound", || speaker.is_playing());
     thread::sleep(Duration::from_secs(5)); // learns how bad the network is
     let before = receiver.status();
-    thread::sleep(Duration::from_secs(8));
+    let stalls = sleep_counting_stalls(Duration::from_secs(8));
     let after = receiver.status();
     let interruptions = after.playout.underruns - before.playout.underruns;
-    // None on a desktop; shared CI machines add delays of their own.
-    assert!(interruptions <= 8, "{interruptions} interruptions in 8 s");
+    println!("{interruptions} interruptions, {stalls} stalls of this computer");
+    assert!(interruptions <= 2 + stalls, "{interruptions} interruptions, only {stalls} stalls");
     assert!(after.decoder.lost > before.decoder.lost, "the proxy does drop packets");
     let latency = after.playout.software_latency_ms.unwrap();
     assert!(latency < 110.0, "{latency}");
