@@ -44,13 +44,14 @@ codesign --verify --strict --verbose=2 "$app"
 ln -s /Applications "$work/image/Applications"
 image="$root/dist/AudioSender-$version-macos-$arch.dmg"
 rm -f "$image"
-# Fails now and then with "Resource busy" while the system indexes the new files.
+# Either step fails now and then with "Resource busy" or "temporarily unavailable", because the
+# system is still looking at the new files.
 for attempt in 1 2 3 4 5; do
-    if hdiutil create -volname AudioSender -srcfolder "$work/image" -format UDZO -ov "$image"; then
+    if hdiutil create -volname AudioSender -srcfolder "$work/image" -format UDZO -ov "$image" &&
+        { sleep 1; hdiutil verify "$image"; }; then
         break
     fi
     [ "$attempt" -lt 5 ] || exit 1
     sleep 5
 done
-hdiutil verify "$image"
 echo "$image"
