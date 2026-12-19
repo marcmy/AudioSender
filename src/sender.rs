@@ -1,0 +1,354 @@
+//! Captures system audio and streams it to every receiver that asks.
+//!
+//! Two threads do the work. The *control* thread sleeps in `recv` and handles receivers coming
+//! and going. The *capture* thread sleeps until the system has audio, then encodes and sends it
+//! right there, with no queues in between. While nobody listens the capture device is closed
+//! and the process is idle.
+
+use crate::audio::capture::{Capture, CaptureBackend};
+use crate::audio::codec::pcm_packet_samples;
+use crate::audio::packetizer::{PacketKind, Packetizer, PacketizerSettings, Wanted};
+use crate::audio::types::FrameDuration;
+use crate::network::discovery::Announcer;
+use crate::network::protocol::{ClientMessage, Codec, Welcome};
+use crate::network::session::{Change, Sessions, Target};
+use crate::network::socket::stream_socket;
+use crate::platform::thread::raise_priority;
+use crate::time::now_us;
+use anyhow::Result;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const CONTROL_POLL: Duration = Duration::from_millis(250);
+const CAPTURE_POLL: Duration = Duration::from_millis(250);
+const RETRY: Duration = Duration::from_millis(500);
+
+pub struct SenderOptions {
+    pub name: String,
+    pub bind: SocketAddr,
+    /// Broadcast our presence so that receivers find us.
+    pub announce: bool,
+}
+
+/// Can be changed while streaming.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SenderSettings {
+    /// `None` follows the system default.
+    pub device: Option<String>,
+    /// For receivers without a preference.
+    pub codec: Codec,
+    pub frame: FrameDuration,
+    pub bitrate_bps: i32,
+    pub gain: f32,
+}
+
+impl SenderSettings {
+    fn packetizer(&self) -> PacketizerSettings {
+        PacketizerSettings { frame: self.frame, bitrate_bps: self.bitrate_bps, gain: self.gain }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SenderStatus {
+    pub receivers: usize,
+    pub packets: u64,
+    pub bytes: u64,
+    /// Current problem, if any. Retried until it goes away.
+    pub error: Option<String>,
+}
+
+/// What the capture thread works from. It looks only when `generation` changes.
+struct Plan {
+    targets: Vec<Target>,
+    settings: SenderSettings,
+}
+
+struct Shared {
+    stop: AtomicBool,
+    plan: Mutex<Plan>,
+    generation: AtomicU32,
+    changed: Condvar,
+    receivers: AtomicU32,
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    peak: AtomicU32,
+    error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn plan_changed(&self) {
+        self.generation.fetch_add(1, Relaxed);
+        self.changed.notify_all();
+    }
+
+    fn set_error(&self, error: Option<String>) {
+        if let Some(e) = &error {
+            log::warn!("Capture: {e}");
+        }
+        *self.error.lock().unwrap() = error;
+    }
+}
+
+pub struct Sender {
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    _announcer: Option<Announcer>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Sender {
+    pub fn start(
+        options: SenderOptions,
+        settings: SenderSettings,
+        backend: Arc<dyn CaptureBackend>,
+    ) -> Result<Self> {
+        let socket = Arc::new(stream_socket(options.bind)?);
+        socket.set_read_timeout(Some(CONTROL_POLL))?;
+        let addr = socket.local_addr()?;
+        // Random, so that receivers can tell a restarted sender from the old one.
+        let stream_id = RandomState::new().build_hasher().finish() as u32;
+        let packetizer = Packetizer::new(stream_id, settings.packetizer())?;
+        let announcer = match options.announce {
+            true => Some(Announcer::start(&options.name, addr.port())?),
+            false => None,
+        };
+
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            plan: Mutex::new(Plan { targets: vec![], settings }),
+            generation: AtomicU32::new(0),
+            changed: Condvar::new(),
+            receivers: AtomicU32::new(0),
+            packets: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            peak: AtomicU32::new(0),
+            error: Mutex::new(None),
+        });
+        // Built first, so that dropping it stops the threads if a later step fails.
+        let mut sender = Self { shared, addr, _announcer: announcer, threads: vec![] };
+        let (shared, control_socket) = (sender.shared.clone(), socket.clone());
+        sender.threads.push(
+            thread::Builder::new()
+                .name("control".into())
+                .spawn(move || control(&shared, &control_socket, stream_id))?,
+        );
+        let shared = sender.shared.clone();
+        sender.threads.push(
+            thread::Builder::new()
+                .name("capture".into())
+                .spawn(move || capture(&shared, &socket, &*backend, packetizer))?,
+        );
+        log::info!("Sending on UDP port {}", addr.port());
+        Ok(sender)
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn update(&self, settings: SenderSettings) {
+        let mut plan = self.shared.plan.lock().unwrap();
+        if plan.settings != settings {
+            plan.settings = settings;
+            self.shared.plan_changed();
+        }
+    }
+
+    pub fn status(&self) -> SenderStatus {
+        let s = &self.shared;
+        SenderStatus {
+            receivers: s.receivers.load(Relaxed) as usize,
+            packets: s.packets.load(Relaxed),
+            bytes: s.bytes.load(Relaxed),
+            error: s.error.lock().unwrap().clone(),
+        }
+    }
+
+    /// Loudest captured sample since the last call.
+    pub fn take_peak(&self) -> f32 {
+        f32::from_bits(self.shared.peak.swap(0, Relaxed))
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Relaxed);
+        self.shared.changed.notify_all();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---- Control thread --------------------------------------------------------------------------
+
+fn control(shared: &Shared, socket: &UdpSocket, stream_id: u32) {
+    let mut sessions = Sessions::new();
+    let mut generation = u32::MAX;
+    let mut buf = [0u8; 256];
+    while !shared.stop.load(Relaxed) {
+        let received = socket.recv_from(&mut buf);
+        let now = now_us();
+        let mut changed = sessions.expire(now) > 0;
+        match received {
+            Ok((n, from)) => {
+                if let Some(message) = ClientMessage::decode(&buf[..n]) {
+                    let change = sessions.on_message(&message, from, now);
+                    if change != Change::None {
+                        log::info!("Receiver {from}: {change:?}");
+                        changed = true;
+                    }
+                    if let ClientMessage::Hello { session, codec, client_us } = message {
+                        let reply = welcome(shared, stream_id, session, codec, client_us);
+                        let n = reply.encode(&mut buf);
+                        let _ = socket.send_to(&buf[..n], from);
+                    }
+                }
+            }
+            // A receiver that quit without saying goodbye.
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                changed |= sessions.on_port_unreachable() != Change::None;
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => thread::sleep(Duration::from_millis(10)),
+        }
+        // The settings contain the default codec, which affects the targets as well.
+        if changed || generation != shared.generation.load(Relaxed) {
+            shared.receivers.store(sessions.len() as u32, Relaxed);
+            let mut plan = shared.plan.lock().unwrap();
+            let targets: Vec<_> = sessions.targets(plan.settings.codec).collect();
+            if targets != plan.targets {
+                plan.targets = targets;
+                shared.plan_changed();
+            }
+            generation = shared.generation.load(Relaxed);
+        }
+    }
+}
+
+fn welcome(
+    shared: &Shared,
+    stream_id: u32,
+    session: u64,
+    codec: Option<Codec>,
+    client_us: u64,
+) -> Welcome {
+    let (default_codec, frame) = {
+        let plan = shared.plan.lock().unwrap();
+        (plan.settings.codec, plan.settings.frame)
+    };
+    let codec = codec.unwrap_or(default_codec);
+    let samples = match codec {
+        Codec::Opus => frame.samples(),
+        Codec::Pcm16 => pcm_packet_samples(frame),
+    };
+    Welcome {
+        stream_id,
+        session,
+        echo_us: client_us,
+        server_us: now_us(),
+        codec,
+        frame_samples: samples as u16,
+    }
+}
+
+// ---- Capture thread --------------------------------------------------------------------------
+
+fn wanted(targets: &[Target]) -> Wanted {
+    let any = |legacy, codec| targets.iter().any(|t| t.legacy == legacy && t.codec == codec);
+    Wanted {
+        opus: any(false, Codec::Opus),
+        pcm: any(false, Codec::Pcm16),
+        legacy: any(true, Codec::Opus),
+    }
+}
+
+fn receives(target: &Target, kind: PacketKind) -> bool {
+    match kind {
+        PacketKind::Legacy => target.legacy,
+        PacketKind::Current(codec) => !target.legacy && target.codec == codec,
+    }
+}
+
+fn capture(
+    shared: &Shared,
+    socket: &UdpSocket,
+    backend: &dyn CaptureBackend,
+    mut packetizer: Packetizer,
+) {
+    let _priority = raise_priority();
+    let mut targets = vec![];
+    while !shared.stop.load(Relaxed) {
+        let device = {
+            let plan = shared.plan.lock().unwrap();
+            if plan.targets.is_empty() {
+                let _ = shared.changed.wait_timeout(plan, RETRY);
+                continue;
+            }
+            plan.settings.device.clone()
+        };
+        let mut source = match backend.open(device.as_deref()) {
+            Ok(source) => source,
+            Err(e) => {
+                shared.set_error(Some(format!("{e:#}")));
+                thread::sleep(RETRY);
+                continue;
+            }
+        };
+        shared.set_error(None);
+        log::info!("Capturing {}", device.as_deref().unwrap_or("the default device"));
+
+        let mut formats = Wanted::default();
+        let mut generation = None;
+        while !shared.stop.load(Relaxed) {
+            if generation != Some(shared.generation.load(Relaxed)) {
+                let plan = shared.plan.lock().unwrap();
+                generation = Some(shared.generation.load(Relaxed));
+                if plan.settings.device != device || plan.targets.is_empty() {
+                    break;
+                }
+                targets.clone_from(&plan.targets);
+                formats = wanted(&targets);
+                if let Err(e) = packetizer.apply(plan.settings.packetizer()) {
+                    shared.set_error(Some(e.to_string()));
+                }
+            }
+            let result = source.read(CAPTURE_POLL, &mut |block| {
+                let peak = block.iter().fold(0f32, |a, b| a.max(b.abs()));
+                // Positive floats order like their bit patterns.
+                shared.peak.fetch_max(peak.to_bits(), Relaxed);
+                let sent = packetizer.push(block, now_us(), formats, |kind, datagram| {
+                    for t in targets.iter().filter(|t| receives(t, kind)) {
+                        // A receiver that cannot be reached expires on its own.
+                        if socket.send_to(datagram, t.addr).is_ok() {
+                            shared.packets.fetch_add(1, Relaxed);
+                            shared.bytes.fetch_add(datagram.len() as u64, Relaxed);
+                        }
+                    }
+                });
+                if let Err(e) = sent {
+                    shared.set_error(Some(e.to_string()));
+                }
+            });
+            match result {
+                Ok(Capture::Audio | Capture::Idle) => {}
+                Ok(Capture::DeviceChanged) => {
+                    log::info!("The default output device changed");
+                    break;
+                }
+                Err(e) => {
+                    shared.set_error(Some(format!("{e:#}")));
+                    drop(source);
+                    thread::sleep(RETRY);
+                    break;
+                }
+            }
+        }
+    }
+}

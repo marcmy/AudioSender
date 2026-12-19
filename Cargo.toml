@@ -1,35 +1,36 @@
 [package]
 name = "audio_sender"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT"
-description = "Ultra-low latency audio streaming between Windows computers"
+description = "Low-latency audio streaming from Windows to Windows and macOS over a LAN"
+default-run = "audio_sender"
+
+[lib]
+name = "audio_sender"
+path = "src/lib.rs"
+
+[[bin]]
+name = "audio_sender"
+path = "src/main.rs"
 
 [dependencies]
-# Audio capture/playback
-windows = { version = "0.52", features = [
-    "Win32_Media_Audio",
-    "Win32_System_Com",
-    "Win32_Foundation",
-    "Win32_System_Threading",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_System_Console",
-] }
-cpal = "0.15"
-
-# Audio codec
-opus = "0.3"
+# Audio output on every platform. `realtime` raises the audio thread's priority.
+cpal = { version = "0.18", features = ["realtime"] }
+# Wait-free ring between the network and audio threads
+rtrb = "0.4"
+# Bundles a current libopus whose build files work with CMake 4
+opus = "0.4"
 
 # Networking
-tokio = { version = "1", features = ["full"] }
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.16"
 
 # GUI
 eframe = "0.31"
 egui = "0.31"
-tray-item = "0.10"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Configuration & persistence
 serde = { version = "1", features = ["derive"] }
@@ -37,22 +38,47 @@ serde_json = "1"
 toml = "0.8"
 directories = "5"
 
-# Windows integration
-windows-service = "0.6"
-winreg = "0.52"
-
 # Utilities
 log = "0.4"
 env_logger = "0.11"
 anyhow = "1"
-thiserror = "1"
 clap = { version = "4", features = ["derive"] }
 hostname = "0.4"
+
+[dev-dependencies]
+# Drives the window without a screen
+egui_kittest = "0.31"
+
+[target.'cfg(windows)'.dependencies]
+tray-item = "0.10"
+winreg = "0.52"
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 
-[build-dependencies]
-embed-resource = "3"
+# The simulator plays hours of audio, so tests need optimised code.
+[profile.test]
+opt-level = 2
+[profile.dev.package."*"]
+opt-level = 2
