@@ -7,7 +7,7 @@ use crate::network::link::LinkState;
 use crate::network::protocol::{Codec, STREAM_PORT};
 use crate::network::socket::stream_socket;
 use crate::platform::instance;
-use crate::receiver::{Receiver, ReceiverStatus};
+use crate::receiver::{MicrophoneState, MicrophoneStatus, Receiver, ReceiverStatus};
 use crate::sender::{Sender, SenderOptions, SenderStatus};
 use anyhow::Result;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -80,6 +80,14 @@ impl Engine {
             Self::Receiving(r) => r.take_peak(),
         }
     }
+
+    /// Loudest sample this computer's microphone recorded since the last call.
+    pub fn take_microphone_peak(&self) -> f32 {
+        match self {
+            Self::Sending(_) => 0.0,
+            Self::Receiving(r) => r.take_microphone_peak(),
+        }
+    }
 }
 
 pub fn describe_sender(s: &SenderStatus) -> Summary {
@@ -89,7 +97,16 @@ pub fn describe_sender(s: &SenderStatus) -> Summary {
         (None, 1) => (Health::Good, "Streaming to 1 receiver".into()),
         (None, n) => (Health::Good, format!("Streaming to {n} receivers")),
     };
-    Summary { health, status, details: vec![], packets: s.packets, bytes: s.bytes }
+    let details = s.microphone.iter().map(|m| {
+        let what = match (&m.error, &m.output, m.latency_ms) {
+            (Some(error), ..) => error.clone(),
+            (None, Some(o), Some(ms)) => format!("{} · {ms:.1} ms measured", o.device),
+            (None, Some(o), None) => o.device.clone(),
+            (None, None, _) => "starting…".into(),
+        };
+        format!("Microphone from {}: {what}", m.from.ip())
+    });
+    Summary { health, status, details: details.collect(), packets: s.packets, bytes: s.bytes }
 }
 
 pub fn describe_receiver(s: &ReceiverStatus) -> Summary {
@@ -108,11 +125,27 @@ pub fn describe_receiver(s: &ReceiverStatus) -> Summary {
         }
         (None, LinkState::Connecting) => (Health::Waiting, format!("Connecting to {sender}…")),
     };
-    let details = match (&s.output, s.state) {
+    let mut details = match (&s.output, s.state) {
         (Some(_), LinkState::Connected) => receiver_details(s),
         _ => vec![],
     };
+    if s.state == LinkState::Connected {
+        details.extend(microphone_line(&s.microphone));
+    }
     Summary { health, status, details, packets: s.packets, bytes: s.bytes }
+}
+
+fn microphone_line(m: &MicrophoneStatus) -> Option<String> {
+    if let Some(error) = &m.error {
+        return Some(error.clone());
+    }
+    match (m.state, &m.input) {
+        (MicrophoneState::Sending, Some(input)) => Some(format!("Microphone: {}", input.device)),
+        (MicrophoneState::Refused, _) => Some(
+            "Microphone: the sender cannot play it (older version, or turned off there)".into(),
+        ),
+        _ => None,
+    }
 }
 
 fn receiver_details(s: &ReceiverStatus) -> Vec<String> {

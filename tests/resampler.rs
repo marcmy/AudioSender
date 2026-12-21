@@ -4,9 +4,14 @@ use std::f64::consts::TAU;
 
 /// Resamples a tone and returns the signal-to-error ratio in dB against the ideal result.
 fn snr(freq: f64, device_rate: u32, ppm: f64) -> f64 {
-    let mut r = Resampler::new(device_rate);
+    snr_between(freq, 48_000, device_rate, ppm)
+}
+
+fn snr_between(freq: f64, from: u32, to: u32, ppm: f64) -> f64 {
+    let device_rate = to;
+    let mut r = Resampler::between(from, to);
     r.set_adjust(ppm * 1e-6);
-    let ratio = 48_000.0 / device_rate as f64 * (1.0 + ppm * 1e-6);
+    let ratio = from as f64 / to as f64 * (1.0 + ppm * 1e-6);
     let mut n = 0u64;
     let mut out = vec![];
     for _ in 0..100 {
@@ -14,7 +19,7 @@ fn snr(freq: f64, device_rate: u32, ppm: f64) -> f64 {
         let mut used = 0;
         let source = || {
             used += 1;
-            let s = (n as f64 * freq * TAU / 48_000.0).sin() as f32 * 0.5;
+            let s = (n as f64 * freq * TAU / from as f64).sin() as f32 * 0.5;
             n += 1;
             [s, -s]
         };
@@ -22,7 +27,7 @@ fn snr(freq: f64, device_rate: u32, ppm: f64) -> f64 {
         assert_eq!(used, need, "input_needed must be exact");
     }
     // Fit amplitude and phase so that only distortion counts as error.
-    let w = freq * TAU / 48_000.0 * ratio;
+    let w = freq * TAU / from as f64 * ratio;
     let tail = &out[2_000..];
     let (mut ss, mut sc, mut cc, mut vs, mut vc) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for (i, v) in tail.iter().enumerate() {
@@ -60,6 +65,14 @@ fn converts_to_44100_and_96000() {
             let db = snr(freq, rate, 0.0);
             assert!(db > 55.0, "{freq} Hz at {rate}: {db:.1} dB");
         }
+    }
+}
+
+#[test]
+fn converts_microphones_to_48000() {
+    for rate in [16_000, 24_000, 44_100, 96_000] {
+        let db = snr_between(1000.0, rate, 48_000, 0.0);
+        assert!(db > 55.0, "1 kHz from {rate}: {db:.1} dB");
     }
 }
 

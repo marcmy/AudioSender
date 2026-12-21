@@ -86,6 +86,8 @@ impl Framer {
 
 pub struct Packetizer {
     stream_id: u32,
+    /// Writes the header of audio going this way.
+    encode_header: fn(&AudioHeader, &mut [u8]),
     settings: PacketizerSettings,
     encoder: OpusEncoder,
     /// How much older the sound in an Opus packet is than the samples that went in.
@@ -98,10 +100,25 @@ pub struct Packetizer {
 }
 
 impl Packetizer {
+    /// Packets of the stream, from sender to receivers.
     pub fn new(stream_id: u32, settings: PacketizerSettings) -> Result<Self> {
+        Self::with_header(stream_id, settings, AudioHeader::encode)
+    }
+
+    /// Packets of a receiver's microphone, going to the sender.
+    pub fn microphone(stream_id: u32, settings: PacketizerSettings) -> Result<Self> {
+        Self::with_header(stream_id, settings, AudioHeader::encode_microphone)
+    }
+
+    fn with_header(
+        stream_id: u32,
+        settings: PacketizerSettings,
+        encode_header: fn(&AudioHeader, &mut [u8]),
+    ) -> Result<Self> {
         let mut encoder = OpusEncoder::new(settings.bitrate_bps)?;
         Ok(Self {
             stream_id,
+            encode_header,
             settings,
             opus_delay_us: (encoder.lookahead_frames()? as f64 / FRAMES_PER_US) as u64,
             encoder,
@@ -151,6 +168,7 @@ impl Packetizer {
             capture_us,
         };
 
+        let encode_header = self.encode_header;
         if wanted.opus || wanted.legacy {
             self.opus.push(block, capture_us, |frame, sequence, us| {
                 let len = self.encoder.encode(frame, &mut self.packet[AUDIO_HEADER_LEN..])?;
@@ -167,7 +185,10 @@ impl Packetizer {
                 }
                 if wanted.opus {
                     let us = us.saturating_sub(self.opus_delay_us);
-                    header(Codec::Opus, frame.len(), sequence, us).encode(&mut self.packet);
+                    encode_header(
+                        &header(Codec::Opus, frame.len(), sequence, us),
+                        &mut self.packet,
+                    );
                     send(PacketKind::Current(Codec::Opus), &self.packet[..end]);
                 }
                 Ok(())
@@ -178,7 +199,7 @@ impl Packetizer {
 
         if wanted.pcm {
             self.pcm.push(block, capture_us, |frame, sequence, us| {
-                header(Codec::Pcm16, frame.len(), sequence, us).encode(&mut self.packet);
+                encode_header(&header(Codec::Pcm16, frame.len(), sequence, us), &mut self.packet);
                 let len = encode_pcm16(frame, &mut self.packet[AUDIO_HEADER_LEN..]);
                 let end = AUDIO_HEADER_LEN + len;
                 send(PacketKind::Current(Codec::Pcm16), &self.packet[..end]);

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use audio_sender::audio::types::FrameDuration;
-use audio_sender::audio::{capture, output};
+use audio_sender::audio::{capture, input, output};
 use audio_sender::config::{AppMode, Config};
 use audio_sender::engine::Engine;
 use audio_sender::network::protocol::Codec;
@@ -40,6 +40,12 @@ enum Command {
         /// Milliseconds of audio per packet: 2.5, 5 or 10
         #[arg(long)]
         frame: Option<FrameDuration>,
+        /// Where to play receivers' microphones; VB-CABLE if omitted
+        #[arg(long, value_name = "OUTPUT")]
+        mic_output: Option<String>,
+        /// Do not play receivers' microphones
+        #[arg(long, conflicts_with = "mic_output")]
+        no_mic: bool,
         #[command(flatten)]
         stats: Stats,
     },
@@ -66,6 +72,12 @@ enum Command {
         /// Volume in percent
         #[arg(long)]
         volume: Option<f32>,
+        /// Send this computer's microphone to the server
+        #[arg(long)]
+        mic: bool,
+        /// Name of the microphone; the built-in one if omitted
+        #[arg(long, value_name = "NAME", requires = "mic")]
+        mic_device: Option<String>,
         #[command(flatten)]
         stats: Stats,
     },
@@ -121,12 +133,14 @@ fn main() -> Result<()> {
             gui::run(config, minimized)
         }
         Command::ListDevices => list_devices(),
-        Command::Server { device, codec, bitrate, frame, stats } => {
+        Command::Server { device, codec, bitrate, frame, mic_output, no_mic, stats } => {
             config.migrate_device_index(&capture::system().devices()?);
             set(&mut config.capture_device, device.map(Some));
             set(&mut config.codec, codec);
             set(&mut config.bitrate_kbps, bitrate);
             set(&mut config.frame_ms, frame);
+            set(&mut config.microphone_output, mic_output.map(Some));
+            config.play_microphone = !no_mic;
             run(AppMode::Server, config, stats)
         }
         Command::Client {
@@ -137,6 +151,8 @@ fn main() -> Result<()> {
             max_buffer,
             device_buffer,
             volume,
+            mic,
+            mic_device,
             stats,
         } => {
             // Without --connect the server is discovered, as in 0.1.0.
@@ -147,6 +163,9 @@ fn main() -> Result<()> {
             set(&mut config.buffer_max_ms, max_buffer);
             set(&mut config.device_buffer_frames, device_buffer.map(Some));
             set(&mut config.last_volume, volume.map(|v| v / 100.0));
+            // Only when asked for: a microphone left on in the window stays off here.
+            config.send_microphone = mic;
+            set(&mut config.microphone_device, mic_device.map(Some));
             run(AppMode::Client, config, stats)
         }
     }
@@ -165,7 +184,8 @@ fn list_devices() -> Result<()> {
     if capture::SUPPORTED {
         show("Devices whose sound can be sent (server --device)", capture::system().devices()?);
     }
-    show("Output devices (client --output)", output::system().devices()?);
+    show("Output devices (client --output, server --mic-output)", output::system().devices()?);
+    show("Microphones (client --mic-device)", input::system().devices()?);
     Ok(())
 }
 
@@ -216,5 +236,18 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(line.split(' ')).is_ok(), "{line}");
         }
+    }
+
+    #[test]
+    fn microphone_options_are_understood() {
+        for line in [
+            "a client --mic",
+            "a client --mic --mic-device X",
+            "a server --mic-output X",
+            "a server --no-mic",
+        ] {
+            assert!(Cli::try_parse_from(line.split(' ')).is_ok(), "{line}");
+        }
+        assert!(Cli::try_parse_from("a server --mic".split(' ')).is_err(), "client only");
     }
 }

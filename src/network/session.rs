@@ -51,6 +51,11 @@ impl Sessions {
         self.0.len()
     }
 
+    /// The address belongs to a receiver we are streaming to.
+    pub fn has_receiver(&self, addr: SocketAddr) -> bool {
+        self.0.iter().any(|s| s.addr == addr)
+    }
+
     pub fn on_message(&mut self, msg: &ClientMessage, addr: SocketAddr, now_us: u64) -> Change {
         match *msg {
             ClientMessage::Hello { session, codec, .. } => {

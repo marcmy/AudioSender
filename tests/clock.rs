@@ -10,6 +10,15 @@ fn exchange(c: &mut ClockSync, t: u64, offset: i64, up: u64, down: u64) {
 #[test]
 fn unknown_until_the_first_reply() {
     assert_eq!(ClockSync::new().to_local(1000), None);
+    assert_eq!(ClockSync::new().to_remote(1000), None);
+}
+
+#[test]
+fn converts_both_ways() {
+    let mut c = ClockSync::new();
+    exchange(&mut c, 1_000_000, 5_000_000, 300, 300);
+    assert_eq!(c.to_remote(1_000_500), Some(6_000_500));
+    assert_eq!(c.to_local(c.to_remote(123_456_789).unwrap()), Some(123_456_789));
 }
 
 #[test]

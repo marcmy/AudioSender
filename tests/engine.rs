@@ -1,12 +1,13 @@
 //! What the user is told.
 
+use audio_sender::audio::input::InputInfo;
 use audio_sender::audio::output::OutputInfo;
 use audio_sender::audio::playout::PlayoutStats;
 use audio_sender::engine::{describe_receiver, describe_sender, Health};
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::Codec;
-use audio_sender::receiver::ReceiverStatus;
-use audio_sender::sender::SenderStatus;
+use audio_sender::receiver::{MicrophoneState, MicrophoneStatus, ReceiverStatus};
+use audio_sender::sender::{MicrophonePlayback, SenderStatus};
 
 fn playing() -> ReceiverStatus {
     ReceiverStatus {
@@ -28,7 +29,51 @@ fn playing() -> ReceiverStatus {
         output: Some(OutputInfo { device: "AirPods".into(), sample_rate: 44_100, channels: 2 }),
         network_error: None,
         output_error: None,
+        microphone: MicrophoneStatus {
+            state: MicrophoneState::Off,
+            input: None,
+            packets: 0,
+            error: None,
+        },
     }
+}
+
+fn microphone_line(s: &ReceiverStatus) -> Option<String> {
+    describe_receiver(s).details.into_iter().find(|l| l.starts_with("Microphone"))
+}
+
+#[test]
+fn microphone_is_not_mentioned_while_off() {
+    assert_eq!(microphone_line(&playing()), None);
+}
+
+#[test]
+fn microphone_in_use_is_named() {
+    let mut s = playing();
+    s.microphone.state = MicrophoneState::Sending;
+    s.microphone.input = Some(InputInfo {
+        device: "MacBook Pro Microphone".into(),
+        sample_rate: 48_000,
+        channels: 1,
+    });
+    let line = microphone_line(&s).unwrap();
+    assert!(line.contains("MacBook Pro Microphone"), "{line}");
+}
+
+#[test]
+fn microphone_the_sender_cannot_play_is_explained() {
+    let mut s = playing();
+    s.microphone.state = MicrophoneState::Refused;
+    let line = microphone_line(&s).unwrap();
+    assert!(line.contains("cannot play"), "{line}");
+}
+
+#[test]
+fn microphone_problem_is_shown() {
+    let mut s = playing();
+    s.microphone.state = MicrophoneState::Sending;
+    s.microphone.error = Some("Microphone: There is no microphone".into());
+    assert_eq!(microphone_line(&s).unwrap(), "Microphone: There is no microphone");
 }
 
 #[test]
@@ -70,4 +115,45 @@ fn sender_without_receivers_is_waiting() {
     assert_eq!(describe_sender(&SenderStatus::default()).health, Health::Waiting);
     let streaming = SenderStatus { receivers: 2, ..Default::default() };
     assert_eq!(describe_sender(&streaming).status, "Streaming to 2 receivers");
+}
+
+fn streaming_with_microphone(error: Option<&str>) -> SenderStatus {
+    let cable = "CABLE Input (VB-Audio Virtual Cable)";
+    SenderStatus {
+        receivers: 1,
+        microphone: Some(MicrophonePlayback {
+            from: "10.0.0.5:61000".parse().unwrap(),
+            output: error.is_none().then(|| OutputInfo {
+                device: cable.into(),
+                sample_rate: 48_000,
+                channels: 2,
+            }),
+            latency_ms: error.is_none().then_some(23.44),
+            error: error.map(String::from),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sender_names_the_microphone_it_plays() {
+    let d = describe_sender(&streaming_with_microphone(None));
+    assert_eq!(d.health, Health::Good);
+    let line = d.details.iter().find(|l| l.starts_with("Microphone")).unwrap();
+    assert!(line.contains("10.0.0.5"), "{line}");
+    assert!(line.contains("CABLE Input"), "{line}");
+    assert!(line.contains("23.4 ms"), "{line}");
+}
+
+#[test]
+fn sender_explains_why_a_microphone_cannot_be_played() {
+    let d = describe_sender(&streaming_with_microphone(Some("VB-CABLE is not installed")));
+    let line = d.details.iter().find(|l| l.starts_with("Microphone")).unwrap();
+    assert!(line.contains("VB-CABLE is not installed"), "{line}");
+}
+
+#[test]
+fn sender_without_a_microphone_does_not_mention_one() {
+    let d = describe_sender(&SenderStatus { receivers: 1, ..Default::default() });
+    assert!(d.details.is_empty());
 }

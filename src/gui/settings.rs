@@ -11,8 +11,9 @@ pub enum Outcome {
     Cancel,
 }
 
-/// Edits `c`. Shows the settings that matter in the current mode.
-pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode) -> Outcome {
+/// Edits `c`. Shows the settings that matter in the current mode. `outputs` are the output
+/// devices.
+pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode, outputs: &[String]) -> Outcome {
     let mut outcome = Outcome::Open;
     egui::Window::new("⚙ Settings")
         .collapsible(false)
@@ -20,7 +21,7 @@ pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode) -> Outcome {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             match mode {
-                AppMode::Server => sending(ui, c),
+                AppMode::Server => sending(ui, c, outputs),
                 AppMode::Client => receiving(ui, c),
             }
             ui.add_space(10.0);
@@ -39,7 +40,7 @@ pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode) -> Outcome {
     outcome
 }
 
-fn sending(ui: &mut egui::Ui, c: &mut Config) {
+fn sending(ui: &mut egui::Ui, c: &mut Config, outputs: &[String]) {
     ui.label("Server Name:");
     ui.text_edit_singleline(&mut c.server_name);
     ui.small("Used from the next start on.");
@@ -68,6 +69,29 @@ fn sending(ui: &mut egui::Ui, c: &mut Config) {
         }
     });
     ui.small("Windows delivers sound every 10 ms, so shorter packets gain little.");
+    ui.add_space(8.0);
+
+    ui.checkbox(&mut c.play_microphone, "Play microphones that receivers send");
+    ui.add_enabled_ui(c.play_microphone, |ui| {
+        const CABLE: &str = "VB-CABLE (found automatically)";
+        let text = c.microphone_output.as_deref().unwrap_or(CABLE).to_owned();
+        let combo = egui::ComboBox::from_id_salt("microphone_output")
+            .width(300.0)
+            .truncate()
+            .selected_text(&text)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut c.microphone_output, None, CABLE);
+                for name in outputs {
+                    ui.selectable_value(&mut c.microphone_output, Some(name.clone()), name);
+                }
+            });
+        let kind = egui::WidgetType::ComboBox;
+        combo.response.widget_info(|| egui::WidgetInfo::labeled(kind, true, &text));
+    });
+    ui.small(
+        "Games and chat programs then record it from \"CABLE Output\". \
+         VB-CABLE is free from vb-audio.com.",
+    );
 }
 
 fn receiving(ui: &mut egui::Ui, c: &mut Config) {

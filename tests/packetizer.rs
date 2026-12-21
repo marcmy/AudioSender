@@ -103,3 +103,18 @@ fn settings_apply_to_a_running_stream() {
     let sequences: Vec<_> = push(&mut p, 480, 10_000, OPUS).iter().map(|s| s.sequence).collect();
     assert_eq!(sequences, [1, 2], "sequence continues");
 }
+
+#[test]
+fn microphone_packets_are_marked_as_such() {
+    let mut p = Packetizer::microphone(7, settings(FrameDuration::Ms5)).unwrap();
+    let mut sent = vec![];
+    p.push(&[0.25f32; 480 * 2], 1_000_000, OPUS, |kind, bytes| {
+        assert_eq!(kind, PacketKind::Current(Codec::Opus));
+        assert_eq!(ServerMessage::decode(bytes), None, "a receiver must not play it");
+        let (header, payload) = decode_microphone(bytes).expect("microphone audio");
+        assert!(!payload.is_empty());
+        sent.push((header.stream_id, header.sequence));
+    })
+    .unwrap();
+    assert_eq!(sent, [(7, 0), (7, 1)]);
+}

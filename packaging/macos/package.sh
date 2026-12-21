@@ -21,6 +21,8 @@ cp "$binary" "$app/Contents/MacOS/audio_sender"
 chmod 755 "$app/Contents/MacOS/audio_sender"
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+# macOS ends a program that opens the microphone without saying why it needs it.
+plutil -extract NSMicrophoneUsageDescription raw "$app/Contents/Info.plist" > /dev/null
 
 iconset="$work/AudioSender.iconset"
 mkdir "$iconset"
@@ -35,8 +37,8 @@ iconutil -c icns "$iconset" -o "$app/Contents/Resources/AudioSender.icns"
 identity=${CODESIGN_IDENTITY:--}
 options=(--force --sign "$identity")
 if [ "$identity" != "-" ]; then
-    # Both are required for notarisation.
-    options+=(--options runtime --timestamp)
+    # Both are required for notarisation. The hardened runtime needs the microphone allowed.
+    options+=(--options runtime --timestamp --entitlements "$here/AudioSender.entitlements")
 fi
 codesign "${options[@]}" "$app"
 codesign --verify --strict --verbose=2 "$app"

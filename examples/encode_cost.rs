@@ -1,7 +1,9 @@
-//! Processor time the sender spends on turning captured audio into packets:
-//! `cargo run --release --example encode_cost`
+//! Processor time the sender spends on turning captured audio into packets, and both sides spend
+//! on a microphone: `cargo run --release --example encode_cost`
+use audio_sender::audio::codec::OpusDecoder;
 use audio_sender::audio::packetizer::{Packetizer, PacketizerSettings, Wanted};
 use audio_sender::audio::types::FrameDuration;
+use audio_sender::network::protocol::decode_microphone;
 use std::time::Instant;
 
 const SECONDS: usize = 60;
@@ -47,4 +49,27 @@ fn main() {
             println!("| {name} | {frame} | {share:.2} % | {kbps} kbit/s |");
         }
     }
+
+    // The microphone: one channel, sent as two identical ones.
+    let mono: Vec<f32> = audio.chunks(2).flat_map(|f| [f[0]; 2]).collect();
+    let settings = PacketizerSettings { frame: FrameDuration::Ms5, bitrate_bps: 64_000, gain: 1.0 };
+    let mut packetizer = Packetizer::microphone(1, settings).unwrap();
+    let wanted = Wanted { opus: true, pcm: false, legacy: false };
+    let mut packets = vec![];
+    let start = Instant::now();
+    for block in mono.chunks(960) {
+        packetizer.push(block, 0, wanted, |_, p| packets.push(p.to_vec())).unwrap();
+    }
+    let encode = start.elapsed().as_secs_f64() / SECONDS as f64 * 100.0;
+    let mut decoder = OpusDecoder::new().unwrap();
+    let mut pcm = [0f32; 960];
+    let start = Instant::now();
+    for packet in &packets {
+        decoder.decode(decode_microphone(packet).unwrap().1, &mut pcm).unwrap();
+    }
+    let decode = start.elapsed().as_secs_f64() / SECONDS as f64 * 100.0;
+    let kbps = packets.iter().map(|p| p.len() + 28).sum::<usize>() * 8 / SECONDS / 1000;
+    println!();
+    println!("Microphone, Opus 64 kbit/s, 5 ms: {kbps} kbit/s on the network,");
+    println!("{encode:.2} % of a core to encode (receiver), {decode:.2} % to decode (sender)");
 }

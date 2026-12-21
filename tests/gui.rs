@@ -109,10 +109,55 @@ fn main_window_choices_survive_the_settings_window() {
         last_server_ip: "10.1.1.1".into(),
         output_device: Some("Headphones".into()),
         last_volume: 0.3,
+        send_microphone: true,
+        microphone_device: Some("USB Mic".into()),
         ..client()
     };
     let mut h = window(config.clone());
     click(&mut h, "⚙ Settings");
     click(&mut h, "💾 Save");
     assert_eq!(saved(), config);
+}
+
+/// Steps until the delayed save has happened.
+fn wait_for_save(h: &mut Harness<App>) -> Config {
+    let start = Instant::now();
+    while SAVED.lock().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5), "never saved");
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    saved()
+}
+
+#[test]
+fn microphone_is_offered_but_off() {
+    let _turn = TURN.lock();
+    let mut h = window(client());
+    h.get_by_label("Automatic (built-in if there is one)");
+    assert!(h.query_by_label("Mic:").is_none(), "no meter while off");
+    click(&mut h, "🎤 Send microphone");
+    assert!(wait_for_save(&mut h).send_microphone);
+    h.get_by_label("Mic:");
+}
+
+#[test]
+fn sender_hides_the_receivers_microphone_controls() {
+    let _turn = TURN.lock();
+    let h = window(Config { last_mode: AppMode::Server, ..Config::default() });
+    if cfg!(windows) {
+        assert!(h.query_by_label("🎤 Send microphone").is_none());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn sender_can_stop_playing_microphones() {
+    let _turn = TURN.lock();
+    let mut h = window(Config { last_mode: AppMode::Server, ..Config::default() });
+    click(&mut h, "⚙ Settings");
+    h.get_by_label("VB-CABLE (found automatically)");
+    click(&mut h, "Play microphones that receivers send");
+    click(&mut h, "💾 Save");
+    assert!(!saved().play_microphone);
 }

@@ -107,3 +107,32 @@ fn empty_address_means_discovery() {
     let c = Config { last_server_ip: "  ".into(), ..Config::default() };
     assert_eq!(c.source(), Source::Discover);
 }
+
+#[test]
+fn microphone_is_off_until_turned_on_and_vb_cable_is_the_default_destination() {
+    let c = Config::parse(OLD).unwrap();
+    let r = c.receiver_settings();
+    assert!(!r.microphone, "never records unasked, also after an update");
+    assert_eq!(r.microphone_device, None, "the built-in microphone where there is one");
+    let s = c.sender_settings();
+    assert!(s.play_microphone);
+    assert_eq!(s.microphone_output, None, "VB-CABLE");
+}
+
+#[test]
+fn microphone_settings_reach_the_engine_and_survive_saving() {
+    let c = Config {
+        send_microphone: true,
+        microphone_device: Some("USB Mic".into()),
+        play_microphone: false,
+        microphone_output: Some("Speakers".into()),
+        ..Config::default()
+    };
+    assert_eq!(Config::parse(&c.to_toml().unwrap()).unwrap(), c);
+    let r = c.receiver_settings();
+    assert!(r.microphone);
+    assert_eq!(r.microphone_device.as_deref(), Some("USB Mic"));
+    let s = c.sender_settings();
+    assert!(!s.play_microphone);
+    assert_eq!(s.microphone_output.as_deref(), Some("Speakers"));
+}
