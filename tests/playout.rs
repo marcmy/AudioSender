@@ -214,3 +214,29 @@ fn volume_changes_apply_smoothly() {
     assert!(step < 0.01, "jumped by {step}");
     assert!((buf[9000] - 0.25).abs() < 0.01, "{}", buf[9000]);
 }
+
+#[test]
+fn a_new_stream_in_the_buffer_fades_in_rather_than_clicking() {
+    // The sender restarted while sound was still buffered: an unrelated signal follows. In
+    // short callbacks the change can fall at the end of one and come out in the next.
+    for callback in [480, 100, 7] {
+        let (writer, out) = &mut playout(Arc::new(PlayoutShared::new(20.0, 400.0)), 48_000);
+        let (mut left, mut buf) = (vec![], vec![0f32; callback * 2]);
+        for block in 0..100u64 {
+            let now = block * 10_000;
+            if block == 50 {
+                writer.restart();
+            }
+            let level = if block < 50 { 0.5 } else { -0.5 };
+            assert!(writer.write(&[level; 960], now, None));
+            while left.len() < (block as usize + 1) * 480 {
+                out.render(&mut buf, 2, now, 0);
+                left.extend(buf.iter().step_by(2));
+            }
+        }
+        let first = left.iter().position(|s| *s > 0.45).expect("the first stream plays");
+        assert!(left.last().unwrap() < &-0.45, "{callback}: the second one too");
+        let step = largest_step(&left[first..]);
+        assert!(step < 0.05, "{callback}: jumped by {step}");
+    }
+}

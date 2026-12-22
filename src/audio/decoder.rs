@@ -3,7 +3,7 @@
 use super::codec::{decode_pcm16, OpusDecoder};
 use super::playout::RingWriter;
 use super::reorder::{PacketInfo, Pop, Pushed, Reorder};
-use super::types::{CHANNELS, MAX_FRAME_SAMPLES};
+use super::types::{CHANNELS, MAX_FRAME_SAMPLES, SAMPLE_RATE};
 use crate::network::protocol::{AudioHeader, Codec};
 use anyhow::Result;
 
@@ -63,7 +63,16 @@ pub struct StreamDecoder {
     samples: Box<[f32]>,
     last_codec: Codec,
     last_frames: usize,
+    /// When the sound played last ends, on the capture clock, if known.
+    last_end_us: Option<i64>,
     stats: DecoderStats,
+}
+
+/// Packets hold a multiple of 2.5 ms.
+const PACKET_UNIT: usize = 120;
+
+fn duration_us(frames: usize) -> i64 {
+    frames as i64 * 1_000_000 / SAMPLE_RATE as i64
 }
 
 impl StreamDecoder {
@@ -76,6 +85,7 @@ impl StreamDecoder {
             samples: vec![0.0; MAX_FRAME_SAMPLES * CHANNELS].into_boxed_slice(),
             last_codec: Codec::Opus,
             last_frames: 0,
+            last_end_us: None,
             stats: DecoderStats::default(),
         })
     }
@@ -101,6 +111,7 @@ impl StreamDecoder {
     }
 
     fn begin_stream(&mut self) {
+        self.last_end_us = None;
         let _ = self.opus.reset();
         self.pcm = PcmConcealer::default();
         if let Some(writer) = &mut self.writer {
@@ -135,6 +146,21 @@ impl StreamDecoder {
         self.poll(now_us);
     }
 
+    /// How much sound a lost packet held. The sender may have changed the packet length just
+    /// then, so the time until the next packet here decides, where capture times are known.
+    fn lost_frames(&self) -> usize {
+        let guess = self.last_frames;
+        let (Some(end), Some((missing, info))) = (self.last_end_us, self.reorder.next_present())
+        else {
+            return guess;
+        };
+        let Some(next_us) = info.capture_us else { return guess };
+        // The lost packet and the others missing before the next one share the gap.
+        let gap = (next_us - end) as f64 * SAMPLE_RATE as f64 / 1e6 / (missing + 1) as f64;
+        let units = (gap / PACKET_UNIT as f64).round().max(1.0) as usize;
+        (units * PACKET_UNIT).min(self.samples.len() / CHANNELS)
+    }
+
     /// Passes on everything that is ready, giving up on packets that have been missing too long.
     pub fn poll(&mut self, now_us: u64) {
         loop {
@@ -142,7 +168,9 @@ impl StreamDecoder {
                 Pop::Empty => return,
                 Pop::Lost => {
                     self.stats.lost += 1;
-                    let out = &mut self.samples[..self.last_frames * CHANNELS];
+                    let frames = self.lost_frames();
+                    self.last_end_us = self.last_end_us.map(|end| end + duration_us(frames));
+                    let out = &mut self.samples[..frames * CHANNELS];
                     if out.is_empty() {
                         continue;
                     }
@@ -154,7 +182,7 @@ impl StreamDecoder {
                             }
                         }
                     }
-                    (self.last_frames, None)
+                    (frames, None)
                 }
                 Pop::Packet(packet) => {
                     if self.writer.is_none() {
@@ -175,7 +203,9 @@ impl StreamDecoder {
                     };
                     self.last_codec = codec;
                     self.last_frames = frames;
-                    (frames, packet.info.and_then(|i| i.capture_us))
+                    let capture_us = packet.info.and_then(|i| i.capture_us);
+                    self.last_end_us = capture_us.map(|c| c + duration_us(frames));
+                    (frames, capture_us)
                 }
             };
             if let Some(writer) = &mut self.writer {

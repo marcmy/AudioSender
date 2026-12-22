@@ -8,8 +8,19 @@ use std::sync::Arc;
 
 /// Streams two seconds of a tone, drops the packets `drop` selects, returns what is played.
 fn play(codec: Codec, legacy: bool, drop: impl Fn(u32) -> bool) -> (Vec<f32>, DecoderStats) {
-    let settings =
-        PacketizerSettings { frame: FrameDuration::Ms5, bitrate_bps: 256_000, gain: 1.0 };
+    play_changing(codec, legacy, drop, None)
+}
+
+/// The same, switching to `change`'s packet length at its block.
+fn play_changing(
+    codec: Codec,
+    legacy: bool,
+    drop: impl Fn(u32) -> bool,
+    change: Option<(u64, FrameDuration)>,
+) -> (Vec<f32>, DecoderStats) {
+    // Starts with 10 ms packets when it changes to others.
+    let frame = if change.is_some() { FrameDuration::Ms10 } else { FrameDuration::Ms5 };
+    let settings = PacketizerSettings { frame, bitrate_bps: 256_000, gain: 1.0 };
     let mut packetizer = Packetizer::new(1, settings).unwrap();
     // Plenty of buffer, so that a late block cannot interrupt playback and shift it.
     let (writer, mut out) = playout(Arc::new(PlayoutShared::new(40.0, 400.0)), 48_000);
@@ -23,6 +34,9 @@ fn play(codec: Codec, legacy: bool, drop: impl Fn(u32) -> bool) -> (Vec<f32>, De
     let (mut heard, mut buf) = (vec![], vec![0f32; 960]);
     for block in 0..200u64 {
         let t = block * 10_000;
+        if let Some((at, frame)) = change.filter(|c| c.0 == block) {
+            packetizer.apply(PacketizerSettings { frame, ..settings }).unwrap();
+        }
         let pcm: Vec<f32> = (block * 480..(block + 1) * 480)
             .flat_map(|n| {
                 let s = (n as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() as f32 * 0.5;
@@ -32,7 +46,8 @@ fn play(codec: Codec, legacy: bool, drop: impl Fn(u32) -> bool) -> (Vec<f32>, De
         packetizer
             .push(&pcm, t, wanted, |_, bytes| match ServerMessage::decode(bytes).unwrap() {
                 ServerMessage::Audio { header, payload } if !drop(header.sequence) => {
-                    decoder.on_audio(&header, payload, t, None)
+                    // As if the clocks were aligned.
+                    decoder.on_audio(&header, payload, t, Some(header.capture_us as i64))
                 }
                 ServerMessage::LegacyAudio { sequence, payload } if !drop(sequence) => {
                     decoder.on_legacy_audio(sequence, payload, t)
@@ -73,6 +88,29 @@ fn lost_packets_are_concealed_without_clicks_or_time_shift() {
             .count();
         let share = close as f32 / (heard.len() - 90_000) as f32;
         // Opus takes a few packets to converge after each loss. A shifted tone scores below 0.1.
+        assert!(share > 0.75, "{codec:?}: timeline shifted, only {share} lines up");
+    }
+}
+
+#[test]
+fn loss_right_after_a_change_of_packet_length_keeps_the_timeline() {
+    // 10 ms packets for a second, then 2.5 ms ones, the first of which is lost. Concealing
+    // 10 ms for it would shift everything after it by 7.5 ms.
+    let change = Some((100, FrameDuration::Ms2_5));
+    for codec in [Codec::Opus, Codec::Pcm16] {
+        let first_short = match codec {
+            Codec::Opus => 100,
+            Codec::Pcm16 => 200, // two 5 ms packets per 10 ms
+        };
+        let (heard, stats) = play_changing(codec, false, |s| s == first_short, change);
+        assert_eq!(stats.lost, 1, "{codec:?}");
+        let (clean, _) = play_changing(codec, false, |_| false, change);
+        let close = heard[60_000..]
+            .iter()
+            .zip(&clean[60_000..])
+            .filter(|(a, b)| (*a - *b).abs() < 0.1)
+            .count();
+        let share = close as f32 / (heard.len() - 60_000) as f32;
         assert!(share > 0.75, "{codec:?}: timeline shifted, only {share} lines up");
     }
 }

@@ -102,3 +102,25 @@ fn oversized_payload_is_refused() {
     let mut r = Reorder::new();
     assert_eq!(r.push(0, &[0u8; 5000], None, 0), Pushed::Invalid);
 }
+
+#[test]
+fn an_old_packet_of_the_same_stream_never_restarts_it() {
+    // Version 2 packets name their stream, so a sender restart shows as a new stream id.
+    // Anything older within one stream is only late, however late.
+    let info = Some(PacketInfo {
+        codec: audio_sender::network::protocol::Codec::Opus,
+        frame_samples: 240,
+        capture_us: None,
+    });
+    let mut r = Reorder::new();
+    for s in 0..=100 {
+        r.push(s, &[1], info, 0);
+        drain(&mut r, 0);
+    }
+    assert_eq!(r.push(36, &[1], info, 0), Pushed::Late, "65 behind");
+    for _ in 0..30 {
+        assert_eq!(r.push(99, &[1], info, 0), Pushed::Late, "many late ones in a row");
+    }
+    assert!(drain(&mut r, 0).is_empty(), "none of them is played again");
+    assert_eq!(r.push(101, &[1], info, 0), Pushed::Stored);
+}
