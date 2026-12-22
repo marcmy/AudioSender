@@ -1,0 +1,139 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Oldest macOS the program and libopus are compiled for; see Info.plist.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo build --locked --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive target/release/audio_sender.exe, README.md, LICENSE "dist/AudioSender-$version-windows-x64.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AudioSender-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  # Builds and packages for both kinds of Mac on Intel, where a runner is free within minutes.
+  # GitHub often has no Apple silicon runner for hours, and the installers must not wait for one.
+  macos:
+    name: macOS x64
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy --target x86_64-apple-darwin,aarch64-apple-darwin && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release --target x86_64-apple-darwin --target aarch64-apple-darwin
+      - name: Package
+        run: |
+          bash packaging/macos/package.sh target/x86_64-apple-darwin/release/audio_sender x64
+          bash packaging/macos/package.sh target/aarch64-apple-darwin/release/audio_sender arm64
+      - name: Check the packaged programs
+        run: |
+          program=/tmp/image/AudioSender.app/Contents/MacOS/audio_sender
+          hdiutil attach dist/*-macos-x64.dmg -mountpoint /tmp/image
+          file "$program"
+          test "$(lipo -archs "$program")" = x86_64
+          "$program" list-devices
+          hdiutil detach /tmp/image
+          # This runner cannot start it; the arm64 job does.
+          hdiutil attach dist/*-macos-arm64.dmg -mountpoint /tmp/image
+          file "$program"
+          test "$(lipo -archs "$program")" = arm64
+          codesign --verify --strict --verbose=2 /tmp/image/AudioSender.app
+          hdiutil detach /tmp/image
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AudioSender-macos-x64
+          path: dist/*-macos-x64.dmg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AudioSender-macos-arm64
+          path: dist/*-macos-arm64.dmg
+          if-no-files-found: error
+      - run: cargo test --locked --no-fail-fast
+
+  # Tests on Apple silicon and starts the installer built above, when a runner turns up.
+  # Nothing waits for it, the release included.
+  macos-arm64:
+    name: macOS arm64
+    needs: macos
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - uses: actions/download-artifact@v8
+        with:
+          name: AudioSender-macos-arm64
+          path: dist
+      - name: Check that the packaged program starts
+        run: |
+          hdiutil attach dist/*-macos-arm64.dmg -mountpoint /tmp/image
+          file /tmp/image/AudioSender.app/Contents/MacOS/audio_sender
+          /tmp/image/AudioSender.app/Contents/MacOS/audio_sender list-devices
+          hdiutil detach /tmp/image
+      - run: cargo test --locked --no-fail-fast
+
+  # Not released yet; keeps the platform layer honest until Linux support is added.
+  linux:
+    name: Linux (check only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "AudioSender $GITHUB_REF_NAME" --generate-notes --draft

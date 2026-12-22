@@ -1,6 +1,6 @@
 /target
+/dist
 *.log
 *.err
-app.rc
 .vscode/
 .idea/

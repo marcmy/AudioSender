@@ -1,74 +1,91 @@
+//! Opus and uncompressed PCM, interleaved stereo at 48 kHz.
+
+use super::types::{FrameDuration, CHANNELS, SAMPLE_RATE};
 use anyhow::Result;
-use opus::{Application, Channels, Decoder, Encoder};
+use opus::{Application, Bitrate, Channels};
 
-use super::types::{AudioFrame, SAMPLE_RATE, CHANNELS, FRAME_SIZE};
-
-const BITRATE: i32 = 160000; // 160 kbps (Higher quality)
-const GAIN: f32 = 0.5;         // User set to 1.0
-
-/// Opus encoder for audio compression
-pub struct OpusEncoder {
-    encoder: Encoder,
-}
+pub struct OpusEncoder(opus::Encoder);
 
 impl OpusEncoder {
-    /// Create a new Opus encoder
-    pub fn new() -> Result<Self> {
-        let mut encoder = Encoder::new(
-            SAMPLE_RATE,
-            Channels::Stereo,
-            Application::Audio, // Optimized for music/high fidelity
-        )?;
-        
-        encoder.set_bitrate(opus::Bitrate::Bits(BITRATE))?;
-        
-        Ok(Self { encoder })
+    pub fn new(bitrate_bps: i32) -> Result<Self> {
+        // `LowDelay` is libopus' RESTRICTED_LOWDELAY: it drops the speech layers and with them
+        // 4 ms of look-ahead (2.5 ms instead of 6.5 ms).
+        let mut encoder = opus::Encoder::new(SAMPLE_RATE, Channels::Stereo, Application::LowDelay)?;
+        encoder.set_bitrate(Bitrate::Bits(bitrate_bps))?;
+        // Keeps packet sizes near the target, so that loud moments do not cause bursts.
+        encoder.set_vbr(true)?;
+        encoder.set_vbr_constraint(true)?;
+        // The maximum of 10 takes 1.7 times the processor time for 0.2 dB.
+        encoder.set_complexity(5)?;
+        Ok(Self(encoder))
     }
-    
-    /// Encode an audio frame to Opus format
-    pub fn encode(&mut self, frame: &AudioFrame) -> Result<Vec<u8>> {
-        // Convert f32 samples to i16 with soft limiting
-        let samples_i16: Vec<i16> = frame
-            .samples
-            .iter()
-            .map(|&s| (s * GAIN * 32768.0).clamp(-32768.0, 32767.0) as i16)
-            .collect();
-        
-        let mut output = vec![0u8; 4000]; // Max Opus frame size
-        let len = self.encoder.encode(&samples_i16, &mut output)?;
-        output.truncate(len);
-        
-        Ok(output)
+
+    /// Delay the codec adds, in samples per channel.
+    pub fn lookahead_frames(&mut self) -> Result<usize> {
+        Ok(self.0.get_lookahead()? as usize)
+    }
+
+    pub fn set_bitrate(&mut self, bps: i32) -> Result<()> {
+        Ok(self.0.set_bitrate(Bitrate::Bits(bps))?)
+    }
+
+    pub fn bitrate(&mut self) -> Result<i32> {
+        Ok(match self.0.get_bitrate()? {
+            Bitrate::Bits(b) => b,
+            Bitrate::Max | Bitrate::Auto => 0,
+        })
+    }
+
+    /// Encodes exactly one frame and returns the packet length.
+    pub fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize> {
+        Ok(self.0.encode_float(pcm, out)?)
     }
 }
 
-/// Opus decoder for audio decompression
-pub struct OpusDecoder {
-    decoder: Decoder,
-}
+pub struct OpusDecoder(opus::Decoder);
 
 impl OpusDecoder {
-    /// Create a new Opus decoder
     pub fn new() -> Result<Self> {
-        let decoder = Decoder::new(SAMPLE_RATE, Channels::Stereo)?;
-        
-        Ok(Self { decoder })
+        Ok(Self(opus::Decoder::new(SAMPLE_RATE, Channels::Stereo)?))
     }
-    
-    /// Decode Opus data to an audio frame
-    pub fn decode(&mut self, data: &[u8], timestamp: u64) -> Result<AudioFrame> {
-        let mut output = vec![0i16; FRAME_SIZE * CHANNELS as usize];
-        let len = self.decoder.decode(data, &mut output, false)?;
-        
-        // CRITICAL FIX: len is samples PER CHANNEL. Total is len * CHANNELS.
-        let total_samples = len * CHANNELS as usize;
-        
-        // Convert i16 samples to f32 (proper conversion: divide by 32768.0)
-        let samples: Vec<f32> = output[..total_samples]
-            .iter()
-            .map(|&s| s as f32 / 32768.0)
-            .collect();
-        
-        Ok(AudioFrame::new(samples, timestamp))
+
+    /// Returns samples per channel.
+    pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<usize> {
+        Ok(self.0.decode_float(packet, out, false)?)
+    }
+
+    /// Synthesises a replacement for a lost packet, filling `out`.
+    pub fn conceal(&mut self, out: &mut [f32]) -> Result<usize> {
+        Ok(self.0.decode_float(&[], out, false)?)
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        Ok(self.0.reset_state()?)
+    }
+}
+
+/// Writes 16-bit little-endian samples and returns the number of bytes.
+pub fn encode_pcm16(pcm: &[f32], out: &mut [u8]) -> usize {
+    for (s, b) in pcm.iter().zip(out.chunks_exact_mut(2)) {
+        // `as` saturates, so overdriven input clips instead of wrapping.
+        b.copy_from_slice(&((s * 32768.0).round() as i16).to_le_bytes());
+    }
+    pcm.len() * 2
+}
+
+/// Returns samples per channel.
+pub fn decode_pcm16(data: &[u8], out: &mut [f32]) -> usize {
+    let n = (data.len() / 2).min(out.len()) / CHANNELS * CHANNELS;
+    for (b, s) in data.chunks_exact(2).zip(&mut out[..n]) {
+        *s = i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0;
+    }
+    n / CHANNELS
+}
+
+/// Samples per PCM packet. 10 ms of PCM exceeds an Ethernet frame, so it is sent as two packets.
+pub const fn pcm_packet_samples(frame: FrameDuration) -> usize {
+    match frame {
+        FrameDuration::Ms10 => FrameDuration::Ms5.samples(),
+        shorter => shorter.samples(),
     }
 }
