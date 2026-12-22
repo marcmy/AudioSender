@@ -82,6 +82,35 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(settings: SenderSettings) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            plan: Mutex::new(Plan { targets: vec![], settings }),
+            generation: AtomicU32::new(0),
+            changed: Condvar::new(),
+            receivers: AtomicU32::new(0),
+            packets: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            peak: AtomicU32::new(0),
+            error: Mutex::new(None),
+        }
+    }
+
+    /// The device to capture from once there is a receiver; None if there is none yet, after
+    /// waiting up to [`RETRY`] for one, or once the sender stops.
+    fn device_for_receivers(&self) -> Option<Option<String>> {
+        // Looked at under the lock, which a stop also takes before notifying.
+        let plan = self.plan.lock().unwrap();
+        if self.stop.load(Relaxed) {
+            return None;
+        }
+        if plan.targets.is_empty() {
+            let _ = self.changed.wait_timeout(plan, RETRY);
+            return None;
+        }
+        Some(plan.settings.device.clone())
+    }
+
     /// Waits as long as `time`, or until the sender stops.
     fn pause(&self, time: Duration) {
         let plan = self.plan.lock().unwrap();
@@ -125,17 +154,7 @@ impl Sender {
             false => None,
         };
 
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            plan: Mutex::new(Plan { targets: vec![], settings }),
-            generation: AtomicU32::new(0),
-            changed: Condvar::new(),
-            receivers: AtomicU32::new(0),
-            packets: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            peak: AtomicU32::new(0),
-            error: Mutex::new(None),
-        });
+        let shared = Arc::new(Shared::new(settings));
         // Built first, so that dropping it stops the threads if a later step fails.
         let mut sender = Self { shared, addr, _announcer: announcer, threads: vec![] };
         let (shared, control_socket) = (sender.shared.clone(), socket.clone());
@@ -297,14 +316,7 @@ fn capture(
     let _priority = raise_priority();
     let mut targets = vec![];
     while !shared.stop.load(Relaxed) {
-        let device = {
-            let plan = shared.plan.lock().unwrap();
-            if plan.targets.is_empty() {
-                let _ = shared.changed.wait_timeout(plan, RETRY);
-                continue;
-            }
-            plan.settings.device.clone()
-        };
+        let Some(device) = shared.device_for_receivers() else { continue };
         let mut source = match backend.open(device.as_deref()) {
             Ok(source) => source,
             Err(e) => {
@@ -364,5 +376,41 @@ fn capture(
         }
         // The next capture's sound does not continue it.
         packetizer.discard_partial();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn settings() -> SenderSettings {
+        SenderSettings {
+            device: None,
+            codec: Codec::Opus,
+            frame: FrameDuration::Ms5,
+            bitrate_bps: 128_000,
+            gain: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_stop_just_before_waiting_for_receivers_is_not_slept_through() {
+        // The stop came after the capture thread looked at the flag, before it took the lock.
+        let shared = Shared::new(settings());
+        shared.stop.store(true, Relaxed);
+        drop(shared.plan.lock());
+        shared.changed.notify_all();
+        let start = Instant::now();
+        assert_eq!(shared.device_for_receivers(), None);
+        assert!(start.elapsed() < RETRY / 4, "waited {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn without_receivers_it_waits_for_one() {
+        let shared = Shared::new(settings());
+        let start = Instant::now();
+        assert_eq!(shared.device_for_receivers(), None);
+        assert!(start.elapsed() >= RETRY * 3 / 4, "woke after {:?}", start.elapsed());
     }
 }
