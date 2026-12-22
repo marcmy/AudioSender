@@ -16,7 +16,8 @@ fn wired_lan_stays_low_latency_without_underruns() {
     let r = Sim { seconds: 120.0, ..Default::default() }.run();
     assert_eq!(r.underruns(2, 120), 0);
     let latency = r.latency(30, 120);
-    assert!(latency < 10.0, "steady latency {latency} ms");
+    // Includes the 10 ms the sender takes to collect a capture batch.
+    assert!(latency < 20.0, "steady latency {latency} ms");
 }
 
 #[test]
@@ -52,7 +53,7 @@ fn buffer_shrinks_again_when_the_network_recovers() {
         Sim { net: WIFI_BUSY, seconds: 300.0, switch: Some((30.0, WIRED)), ..Default::default() }
             .run();
     let (during, after) = (r.latency(15, 30), r.latency(260, 300));
-    assert!(during > 15.0 && after < 10.0, "{during} -> {after}");
+    assert!(during > 25.0 && after < 20.0, "{during} -> {after}");
 }
 
 #[test]
@@ -213,4 +214,30 @@ fn volume_changes_apply_smoothly() {
     let step = buf.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max);
     assert!(step < 0.01, "jumped by {step}");
     assert!((buf[9000] - 0.25).abs() < 0.01, "{}", buf[9000]);
+}
+
+#[test]
+fn a_new_stream_in_the_buffer_fades_in_rather_than_clicking() {
+    // The sender restarted while sound was still buffered: an unrelated signal follows. In
+    // short callbacks the change can fall at the end of one and come out in the next.
+    for callback in [480, 100, 7] {
+        let (writer, out) = &mut playout(Arc::new(PlayoutShared::new(20.0, 400.0)), 48_000);
+        let (mut left, mut buf) = (vec![], vec![0f32; callback * 2]);
+        for block in 0..100u64 {
+            let now = block * 10_000;
+            if block == 50 {
+                writer.restart();
+            }
+            let level = if block < 50 { 0.5 } else { -0.5 };
+            assert!(writer.write(&[level; 960], now, None));
+            while left.len() < (block as usize + 1) * 480 {
+                out.render(&mut buf, 2, now, 0);
+                left.extend(buf.iter().step_by(2));
+            }
+        }
+        let first = left.iter().position(|s| *s > 0.45).expect("the first stream plays");
+        assert!(left.last().unwrap() < &-0.45, "{callback}: the second one too");
+        let step = largest_step(&left[first..]);
+        assert!(step < 0.05, "{callback}: jumped by {step}");
+    }
 }

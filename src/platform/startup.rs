@@ -55,7 +55,7 @@ fn launch_agent(exe: &std::path::Path) -> String {
     let arguments: String = command
         .into_iter()
         .chain(["--minimized"])
-        .map(|a| a.replace('&', "&amp;").replace('<', "&lt;"))
+        .map(|a| a.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
         .map(|a| format!("<string>{a}</string>"))
         .collect();
     format!(
@@ -82,6 +82,12 @@ mod tests {
                         <string>/Applications/A&amp;B.app</string><string>--args</string>\
                         <string>--minimized</string>";
         assert!(plist.contains(expected), "{plist}");
+    }
+
+    #[test]
+    fn login_item_escapes_every_markup_character() {
+        let plist = launch_agent(Path::new("/opt/a<b>&c/audio_sender"));
+        assert!(plist.contains("<string>/opt/a&lt;b&gt;&amp;c/audio_sender</string>"), "{plist}");
     }
 
     #[test]

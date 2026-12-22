@@ -110,6 +110,11 @@ impl Reorder {
         let mut result = Pushed::Stored;
         if let Some(next) = self.next {
             let ahead = sequence.wrapping_sub(next) as i32;
+            // Version 2 packets: a restarted sender comes with a new stream id, and the
+            // receiver starts over. Within one stream an older packet is only ever late.
+            if info.is_some() && ahead < 0 {
+                return Pushed::Late;
+            }
             let late = (-MAX_LATE..0).contains(&ahead);
             if late && self.consecutive_late < MAX_CONSECUTIVE_LATE {
                 self.consecutive_late += 1;
@@ -135,6 +140,17 @@ impl Reorder {
         slot.data[..payload.len()].copy_from_slice(payload);
         self.buffered += 1;
         result
+    }
+
+    /// The nearest packet that is here, and how many missing ones come before it.
+    pub fn next_present(&self) -> Option<(u32, PacketInfo)> {
+        let next = self.next?;
+        self.slots
+            .iter()
+            .filter(|s| s.used)
+            .map(|s| (s.sequence.wrapping_sub(next), s.info))
+            .min_by_key(|(missing, _)| *missing)
+            .and_then(|(missing, info)| Some((missing, info?)))
     }
 
     /// Returns the next packet in order. Call until it returns [`Pop::Empty`].

@@ -1,7 +1,7 @@
 //! Opening output devices. All platform differences are handled by cpal.
 
 use super::playout::{playout, Playout, PlayoutShared, RingWriter};
-use super::unique_labels;
+use super::{find_device, unique_labels};
 use crate::time::now_us;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -89,10 +89,7 @@ impl OutputBackend for Cpal {
         shared: Arc<PlayoutShared>,
     ) -> Result<(RingWriter, OpenOutput)> {
         let device = match name {
-            Some(name) => named_devices()?
-                .into_iter()
-                .find(|d| d.0 == name)
-                .map(|d| d.1)
+            Some(name) => find_device(named_devices()?, name)
                 .with_context(|| format!("Output device '{name}' is not available"))?,
             None => cpal::default_host()
                 .default_output_device()

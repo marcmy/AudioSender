@@ -214,7 +214,9 @@ impl Sim {
                         delay += net.stall - into;
                     }
                 }
-                let base = ((captured + rng.unit() * 100.0 + delay * 1e3) as u64).max(last_arrival);
+                // A batch is sent once all of it has been captured.
+                let sent = captured + batch_us + rng.unit() * 100.0;
+                let base = ((sent + delay * 1e3) as u64).max(last_arrival);
                 last_arrival = base;
                 for p in 0..self.batch_frames / self.packet_frames {
                     let offset_us = (p * self.packet_frames) as f64 / 0.048;

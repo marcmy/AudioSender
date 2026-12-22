@@ -18,7 +18,9 @@ fn window(config: Config) -> Harness<'static, App> {
         *SAVED.lock().unwrap() = Some(c.clone());
         Ok(())
     };
-    let app = App::new(&Default::default(), config, false, store);
+    let mut app = App::new(&Default::default(), config, false, store);
+    // Not the real login item.
+    app.set_login_item(|_| Ok(()));
     let mut harness = Harness::builder()
         .with_size([400.0, 620.0])
         .build_state(|ctx, app: &mut App| app.draw(ctx), app);
@@ -150,6 +152,16 @@ fn sender_hides_the_receivers_microphone_controls() {
     }
 }
 
+#[test]
+fn saved_buffer_settings_are_ones_that_can_apply() {
+    let _turn = TURN.lock();
+    let mut h = window(Config { buffer_size_ms: 50, buffer_max_ms: 20, ..client() });
+    click(&mut h, "⚙ Settings");
+    click(&mut h, "💾 Save");
+    let s = saved();
+    assert_eq!(s.clone().limited(), s, "the largest buffer must leave room for the margin");
+}
+
 #[cfg(windows)]
 #[test]
 fn sender_can_stop_playing_microphones() {
@@ -160,4 +172,41 @@ fn sender_can_stop_playing_microphones() {
     click(&mut h, "Play microphones that receivers send");
     click(&mut h, "💾 Save");
     assert!(!saved().play_microphone);
+}
+
+#[cfg(windows)]
+#[test]
+fn quitting_from_the_tray_keeps_a_change_not_saved_yet() {
+    let _turn = TURN.lock();
+    let mut h = window(client());
+    click(&mut h, "📡 Server");
+    assert!(SAVED.lock().unwrap().is_none(), "saved a second later");
+    let quit = h.state().quitter();
+    quit();
+    assert_eq!(saved().last_mode, AppMode::Server);
+}
+
+static LOGIN_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[test]
+fn a_login_item_error_goes_once_it_works() {
+    use audio_sender::platform::startup::LABEL;
+    use std::sync::atomic::Ordering::SeqCst;
+    let _turn = TURN.lock();
+    LOGIN_FAILS.store(true, SeqCst);
+    let mut h = window(client());
+    h.state_mut().set_login_item(|_| match LOGIN_FAILS.load(SeqCst) {
+        true => anyhow::bail!("denied"),
+        false => Ok(()),
+    });
+    click(&mut h, "⚙ Settings");
+    click(&mut h, LABEL);
+    click(&mut h, "💾 Save");
+    h.get_by_label("Cannot change the login item: denied");
+    LOGIN_FAILS.store(false, SeqCst);
+    click(&mut h, "⚙ Settings");
+    click(&mut h, LABEL);
+    click(&mut h, "💾 Save");
+    h.get_by_label("Ready");
+    assert!(saved().start_with_windows);
 }

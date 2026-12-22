@@ -23,8 +23,10 @@ pub enum Capture {
 /// An open capture stream. Created and used on the capture thread, so it need not be `Send`.
 pub trait CaptureSource {
     /// Waits up to `timeout`, then passes everything available to `sink` as interleaved stereo
-    /// at 48 kHz. An error means the stream is dead and must be opened again.
-    fn read(&mut self, timeout: Duration, sink: &mut dyn FnMut(&[f32])) -> Result<Capture>;
+    /// at 48 kHz, with the time its first sample was captured, on the clock of
+    /// [`now_us`](crate::time::now_us). An error means the stream is dead and must be opened
+    /// again.
+    fn read(&mut self, timeout: Duration, sink: &mut dyn FnMut(&[f32], u64)) -> Result<Capture>;
 }
 
 /// What an operating system must provide to act as a sender.

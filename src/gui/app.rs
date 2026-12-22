@@ -11,6 +11,8 @@ const FULL_WIDTH: f32 = 340.0;
 
 /// Shared with the tray, which must be able to stop the stream while the window sleeps.
 type SharedEngine = Arc<Mutex<Option<Engine>>>;
+/// Settings changed but not saved yet, for the tray too.
+type Unsaved = Arc<Mutex<Option<Config>>>;
 
 pub struct App {
     config: Config,
@@ -18,6 +20,8 @@ pub struct App {
     engine: SharedEngine,
     /// Why starting failed.
     error: Option<String>,
+    /// Why the login item could not be changed.
+    login_error: Option<String>,
     capture_devices: DeviceList,
     output_devices: DeviceList,
     microphones: DeviceList,
@@ -30,7 +34,9 @@ pub struct App {
     tray: Option<crate::platform::tray::Tray>,
     start_minimized: bool,
     unsaved_since: Option<Instant>,
+    unsaved: Unsaved,
     store: fn(&Config) -> anyhow::Result<()>,
+    set_login_item: fn(bool) -> anyhow::Result<()>,
 }
 
 impl App {
@@ -49,6 +55,7 @@ impl App {
             mode,
             engine: SharedEngine::default(),
             error: None,
+            login_error: None,
             capture_devices,
             output_devices: DeviceList::new(|| output::system().devices()),
             microphones: DeviceList::new(|| input::system().devices()),
@@ -60,6 +67,8 @@ impl App {
             tray: None,
             start_minimized,
             unsaved_since: migrated.then(Instant::now),
+            unsaved: Unsaved::default(),
+            set_login_item: startup::set_enabled,
             config,
             store,
         };
@@ -80,16 +89,35 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.request_repaint();
         };
-        let engine = self.engine.clone();
+        let quit = self.quitter();
         let on_quit = move || {
-            // Says goodbye to the other side. The window may be unable to close while hidden.
-            drop(lock(&engine).take());
+            // The window may be unable to close while hidden, so `on_exit` would not run.
+            quit();
             std::process::exit(0);
         };
         match crate::platform::tray::Tray::new(super::TITLE, on_show, on_quit) {
             Ok(tray) => self.tray = Some(tray),
             Err(e) => log::warn!("No tray icon: {e}"),
         }
+    }
+
+    /// Saves what is not saved yet and stops, as tray Quit does before it ends the process.
+    pub fn quitter(&self) -> impl Fn() + Send + Sync + 'static {
+        let (engine, unsaved, store) = (self.engine.clone(), self.unsaved.clone(), self.store);
+        move || {
+            if let Some(config) = lock(&unsaved).take() {
+                if let Err(e) = store(&config) {
+                    log::error!("Cannot save the settings: {e:#}");
+                }
+            }
+            // Says goodbye to the other side.
+            drop(lock(&engine).take());
+        }
+    }
+
+    /// Replaces the function that adds or removes the login item.
+    pub fn set_login_item(&mut self, set: fn(bool) -> anyhow::Result<()>) {
+        self.set_login_item = set;
     }
 
     fn is_running(&self) -> bool {
@@ -121,10 +149,12 @@ impl App {
             engine.update(&self.config);
         }
         self.unsaved_since.get_or_insert_with(Instant::now);
+        *lock(&self.unsaved) = Some(self.config.clone());
     }
 
     fn save(&mut self) {
         self.unsaved_since = None;
+        *lock(&self.unsaved) = None;
         if let Err(e) = (self.store)(&self.config) {
             log::error!("Cannot save the settings: {e:#}");
         }
@@ -141,8 +171,8 @@ impl App {
     }
 }
 
-fn lock(engine: &SharedEngine) -> MutexGuard<'_, Option<Engine>> {
-    engine.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl eframe::App for App {
@@ -307,7 +337,8 @@ impl App {
         }
         ui.add_space(8.0);
 
-        let (color, text) = match (&self.error, &summary) {
+        let error = self.error.as_ref().or(self.login_error.as_ref());
+        let (color, text) = match (error, &summary) {
             (Some(e), _) => (Color32::RED, e.as_str()),
             (None, None) => (Color32::GRAY, "Ready"),
             (None, Some(s)) => (
@@ -392,11 +423,14 @@ impl App {
                     last_volume: self.config.last_volume,
                     ..edited.clone()
                 };
-                self.config = edited;
+                // As loading would make them, so that what is shown is what applies.
+                self.config = edited.limited();
                 self.settings = None;
                 if login_changed {
-                    if let Err(e) = startup::set_enabled(self.config.start_with_windows) {
-                        self.error = Some(format!("Cannot change the login item: {e:#}"));
+                    self.login_error = (self.set_login_item)(self.config.start_with_windows)
+                        .err()
+                        .map(|e| format!("Cannot change the login item: {e:#}"));
+                    if self.login_error.is_some() {
                         self.config.start_with_windows ^= true;
                     }
                 }

@@ -24,6 +24,7 @@ use super::resampler::Resampler;
 use super::types::{CHANNELS, FRAMES_PER_US, SAMPLE_RATE};
 use cpal::{FromSample, Sample};
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -67,7 +68,7 @@ pub struct PlayoutShared {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayoutStats {
-    /// Measured: from the sender's operating system handing over a sample to this computer's
+    /// Measured: from the capture of a sample on the sender to this computer's
     /// output device accepting it. `None` until the clocks are aligned.
     pub software_latency_ms: Option<f32>,
     /// As reported by the output device, not measured. Includes Bluetooth only if the operating
@@ -173,6 +174,7 @@ pub fn playout(shared: Arc<PlayoutShared>, device_rate: u32) -> (RingWriter, Pla
         period: 0.0,
         latency_us: None,
         smoother: Smoother::default(),
+        splice_in: None,
     };
     (writer, playout)
 }
@@ -336,6 +338,8 @@ struct Smoother {
     ramp: f32,
     /// What remains of the sample before the discontinuity.
     tail: [f32; CHANNELS],
+    /// Samples to keep silent before the fade-in starts.
+    hold: usize,
     last: [f32; CHANNELS],
     peak: f32,
 }
@@ -343,15 +347,25 @@ struct Smoother {
 impl Smoother {
     /// The next sample does not continue the previous one.
     fn splice(&mut self) {
+        self.splice_after(0);
+    }
+
+    /// The same, for new audio that only starts `hold` samples later.
+    fn splice_after(&mut self, hold: usize) {
         self.tail = self.last;
         self.ramp = 0.0;
+        self.hold = hold;
     }
 
     #[inline]
     fn next(&mut self, input: [f32; CHANNELS], volume: f32) -> [f32; CHANNELS] {
         self.volume += (volume - self.volume) * VOLUME_SMOOTHING;
         let gain = self.volume * self.ramp;
-        self.ramp = (self.ramp + RAMP).min(1.0);
+        if self.hold > 0 {
+            self.hold -= 1;
+        } else {
+            self.ramp = (self.ramp + RAMP).min(1.0);
+        }
         for c in 0..CHANNELS {
             self.peak = self.peak.max(input[c].abs());
             self.last[c] = input[c] * gain + self.tail[c];
@@ -412,6 +426,8 @@ pub struct Playout {
     period: f64,
     latency_us: Option<f64>,
     smoother: Smoother,
+    /// Output frames until the fade for a new stream that went into the resampler begins.
+    splice_in: Option<usize>,
 }
 
 impl Playout {
@@ -576,19 +592,45 @@ impl Playout {
     {
         let need = self.resampler.input_needed(count);
         let Ok(chunk) = self.samples.read_chunk(need * CHANNELS) else { return };
+        // Where an unrelated stream begins within these frames, which is faded in. Looked at
+        // without taking the marks, which are evaluated below.
+        let end = self.position + need as u64;
+        let boundary = self.marks.read_chunk(self.marks.slots()).ok().and_then(|marks| {
+            let (a, b) = marks.as_slices();
+            let new =
+                a.iter().chain(b).take_while(|m| m.start < end).find(|m| m.stream != self.stream);
+            new.map(|m| m.start.saturating_sub(self.position) as usize)
+        });
         let (first, second) = chunk.as_slices();
         let mut input = first.chunks_exact(CHANNELS).chain(second.chunks_exact(CHANNELS));
+        // Output mixes the old and the new stream while both are in the resampler's window.
+        let mixed = (self.resampler.delay() * 2.0).ceil() as usize;
+        let (mut taken, produced) = (0, Cell::new(0));
+        let splice_at = Cell::new(self.splice_in.take());
         let smoother = &mut self.smoother;
         self.resampler.process(
             count,
-            || input.next().map_or([0.0; 2], |f| [f[0], f[1]]),
+            || {
+                if Some(taken) == boundary {
+                    splice_at.set(Some(produced.get()));
+                }
+                taken += 1;
+                input.next().map_or([0.0; 2], |f| [f[0], f[1]])
+            },
             |frame| {
+                if splice_at.get() == Some(produced.get()) {
+                    smoother.splice_after(mixed);
+                }
+                produced.set(produced.get() + 1);
                 if let Some(slot) = slots.next() {
                     write_frame(slot, smoother.next(frame, volume));
                 }
             },
         );
         chunk.commit_all();
+        // Comes out during the next callback.
+        self.splice_in =
+            splice_at.get().filter(|&at| at >= produced.get()).map(|at| at - produced.get());
         let start = self.position;
         self.position += need as u64;
 

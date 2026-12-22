@@ -119,6 +119,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// Waits as long as `time`, or until the sender stops.
+    fn pause(&self, time: Duration) {
+        let plan = self.plan.lock().unwrap();
+        let _ = self.changed.wait_timeout_while(plan, time, |_| !self.stop.load(Relaxed));
+    }
+
     fn plan_changed(&self) {
         self.generation.fetch_add(1, Relaxed);
         self.changed.notify_all();
@@ -241,6 +247,8 @@ impl Sender {
 impl Drop for Sender {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
+        // Taken so that a thread about to wait sees the flag or gets the notification.
+        drop(self.shared.plan.lock());
         self.shared.changed.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -273,9 +281,13 @@ fn control(shared: &Shared, socket: &UdpSocket, stream_id: u32, feed: Feed) {
                         log::info!("Receiver {from}: {change:?}");
                         changed = true;
                     }
-                    if let ClientMessage::Hello { session, codec, client_us } = message {
-                        let admitted = sessions.has_receiver(from);
-                        let reply = welcome(shared, stream_id, session, codec, client_us, admitted);
+                    // A receiver without a place in the list waits, rather than seeming connected
+                    // or sending its microphone for nothing.
+                    let admitted = sessions.has_receiver(from);
+                    if let (ClientMessage::Hello { session, codec, client_us }, true) =
+                        (message, admitted)
+                    {
+                        let reply = welcome(shared, stream_id, session, codec, client_us);
                         let n = reply.encode(&mut buf);
                         let _ = socket.send_to(&buf[..n], from);
                     }
@@ -361,12 +373,10 @@ fn welcome(
     session: u64,
     codec: Option<Codec>,
     client_us: u64,
-    admitted: bool,
 ) -> Welcome {
     let (default_codec, frame, accepts_microphone) = {
         let plan = shared.plan.lock().unwrap();
-        // A receiver the sender has no room for would be sending its microphone for nothing.
-        (plan.settings.codec, plan.settings.frame, plan.settings.play_microphone && admitted)
+        (plan.settings.codec, plan.settings.frame, plan.settings.play_microphone)
     };
     let codec = codec.unwrap_or(default_codec);
     let samples = match codec {
@@ -423,7 +433,7 @@ fn capture(
             Ok(source) => source,
             Err(e) => {
                 shared.set_error(Some(format!("{e:#}")));
-                thread::sleep(RETRY);
+                shared.pause(RETRY);
                 continue;
             }
         };
@@ -445,11 +455,11 @@ fn capture(
                     shared.set_error(Some(e.to_string()));
                 }
             }
-            let result = source.read(CAPTURE_POLL, &mut |block| {
+            let result = source.read(CAPTURE_POLL, &mut |block, captured| {
                 let peak = block.iter().fold(0f32, |a, b| a.max(b.abs()));
                 // Positive floats order like their bit patterns.
                 shared.peak.fetch_max(peak.to_bits(), Relaxed);
-                let sent = packetizer.push(block, now_us(), formats, |kind, datagram| {
+                let sent = packetizer.push(block, captured, formats, |kind, datagram| {
                     for t in targets.iter().filter(|t| receives(t, kind)) {
                         // A receiver that cannot be reached expires on its own.
                         if socket.send_to(datagram, t.addr).is_ok() {
@@ -471,10 +481,12 @@ fn capture(
                 Err(e) => {
                     shared.set_error(Some(format!("{e:#}")));
                     drop(source);
-                    thread::sleep(RETRY);
+                    shared.pause(RETRY);
                     break;
                 }
             }
         }
+        // The next capture's sound does not continue it.
+        packetizer.discard_partial();
     }
 }
