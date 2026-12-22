@@ -162,9 +162,11 @@ impl Speaker {
         self.peaks.lock().unwrap().len()
     }
 
-    /// Whether the `n`th output opened, counting from 1, is the newest and plays.
+    /// Whether the `n`th output opened, counting from 1, is the newest and plays. Looked at in
+    /// one go, so that the sound of an output opened in between does not count for it.
     fn plays_through(&self, n: usize) -> bool {
-        self.peaks.lock().unwrap().len() == n && self.is_playing()
+        let peaks = self.peaks.lock().unwrap();
+        peaks.len() == n && peaks.last().is_some_and(|peak| *peak > 0.4)
     }
 }
 
@@ -662,8 +664,18 @@ fn loss_duplicates_and_reordering_are_absorbed() {
     // Gaps longer than the largest buffer count as outages.
     let interruptions = (after.playout.underruns + after.playout.outages)
         - (before.playout.underruns + before.playout.outages);
-    println!("{interruptions} interruptions, {stalls} stalls of this computer");
-    assert!(interruptions <= 2 + stalls, "{interruptions} interruptions, only {stalls} stalls");
+    let (p, q) = (&before.playout, &after.playout);
+    let details = format!(
+        "{interruptions} interruptions ({} underruns, {} outages), {stalls} stalls of this \
+         computer; {} trims, {} lost, {:.1} ms buffered",
+        q.underruns - p.underruns,
+        q.outages - p.outages,
+        q.trims - p.trims,
+        after.decoder.lost - before.decoder.lost,
+        q.buffered_ms,
+    );
+    println!("{details}");
+    assert!(interruptions <= 2 + stalls, "{details}");
     assert!(after.decoder.lost > before.decoder.lost, "the proxy does drop packets");
     let latency = after.playout.software_latency_ms.unwrap();
     assert!(latency < 110.0, "{latency}");
