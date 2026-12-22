@@ -302,14 +302,23 @@ impl Worker {
     fn pump(&mut self, addr: SocketAddr, clock_offset_us: i64) -> bool {
         let Some(a) = &mut self.active else { return false };
         let rate = a.input.info.sample_rate;
-        let new = a.pending.len();
+        let mut new = a.pending.len();
         let Some(captured) = a.reader.read(&mut a.pending, rate) else { return false };
         a.last_audio = Instant::now();
-        // Samples left over from before belong to the time just ahead of the new ones. After a
-        // gap in capture, the times are taken from the new ones again.
+        // Samples left over from before belong to the time just ahead of the new ones.
         let left_us = new as u64 * 1_000_000 / rate as u64;
-        if new == 0 || (a.pending_us + left_us).abs_diff(captured) > GAP_US {
-            a.pending_us = captured.saturating_sub(left_us);
+        if (a.pending_us + left_us).abs_diff(captured) > GAP_US {
+            // A gap in capture. Whatever is left of the sound before it, here, in the
+            // resampler or in an unfinished packet, would be sent as if it came after it.
+            a.pending.drain(..new);
+            new = 0;
+            if a.resampler.is_some() {
+                a.resampler = Some(Resampler::between(rate, SAMPLE_RATE));
+            }
+            self.packetizer.discard_partial();
+            a.pending_us = captured;
+        } else if new == 0 {
+            a.pending_us = captured;
         }
         let loudest = a.pending[new..].iter().fold(0f32, |m, s| m.max(s.abs()));
         self.shared.peak.fetch_max(loudest.to_bits(), Relaxed);

@@ -71,6 +71,21 @@ struct Shared {
     playout: Arc<PlayoutShared>,
 }
 
+impl Shared {
+    /// Whether audio arrives, so that a device should be open.
+    fn has_audio(&self) -> bool {
+        let last = self.last_audio_us.load(Relaxed);
+        last != 0 && now_us().saturating_sub(last) <= IDLE_US
+    }
+
+    /// Wakes the output thread. Taking its lock first means that a thread about to nap either
+    /// sees what changed or gets the notification.
+    fn wake(&self) {
+        drop(self.choice.lock().unwrap());
+        self.changed.notify_all();
+    }
+}
+
 /// Owns the output thread. Dropping it closes the device.
 pub struct Player {
     shared: Arc<Shared>,
@@ -123,7 +138,7 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
-        self.shared.changed.notify_all();
+        self.shared.wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -141,7 +156,7 @@ impl Feed {
     /// Audio is about to come: opens the device early, so that none is lost while it starts.
     pub fn expect_audio(&self, now_us: u64) {
         if self.shared.last_audio_us.compare_exchange(0, now_us, Relaxed, Relaxed).is_ok() {
-            self.shared.changed.notify_all();
+            self.shared.wake();
         }
     }
 
@@ -150,7 +165,7 @@ impl Feed {
     fn on_arrival(&self, now_us: u64) {
         let before = self.shared.last_audio_us.swap(now_us, Relaxed);
         if before == 0 || now_us.saturating_sub(before) > IDLE_US {
-            self.shared.changed.notify_all();
+            self.shared.wake();
         }
     }
 
@@ -249,8 +264,7 @@ fn run(shared: &Shared, backend: &dyn OutputBackend, writers: &mpsc::Sender<Opti
 
     while !shared.stop.load(Relaxed) {
         let choice = shared.choice.lock().unwrap().clone();
-        let last_audio = shared.last_audio_us.load(Relaxed);
-        let idle = last_audio == 0 || now_us().saturating_sub(last_audio) > IDLE_US;
+        let idle = !shared.has_audio();
 
         let close = active.as_mut().and_then(|a| {
             if a.choice != choice {
@@ -301,16 +315,59 @@ fn run(shared: &Shared, backend: &dyn OutputBackend, writers: &mpsc::Sender<Opti
             }
         }
 
-        let choice = shared.choice.lock().unwrap();
-        if !shared.stop.load(Relaxed) {
-            let _ = shared.changed.wait_timeout(choice, POLL);
-        }
+        nap(shared, active.is_none() && Instant::now() >= next_attempt);
     }
+}
+
+/// Waits up to [`POLL`] for a change. `for_audio`: a device would be opened for audio now.
+fn nap(shared: &Shared, for_audio: bool) {
+    let choice = shared.choice.lock().unwrap();
+    // Looked at under the lock: audio that came since the last look may have notified already.
+    if shared.stop.load(Relaxed) || (for_audio && shared.has_audio()) {
+        return;
+    }
+    let _ = shared.changed.wait_timeout(choice, POLL);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::find_virtual_cable;
+    use super::*;
+
+    fn shared() -> Shared {
+        Shared {
+            stop: AtomicBool::new(false),
+            choice: Mutex::default(),
+            changed: Condvar::new(),
+            fallback: Fallback::SystemDefault,
+            last_audio_us: AtomicU64::new(0),
+            status: Mutex::default(),
+            playout: Arc::new(PlayoutShared::new(10.0, 100.0)),
+        }
+    }
+
+    #[test]
+    fn audio_that_came_before_the_nap_ends_it_at_once() {
+        // The output thread found no audio, then audio arrived and its notification went out
+        // before the thread began to wait: the notification is gone, the audio is not.
+        let shared = shared();
+        shared.last_audio_us.store(now_us().max(1), Relaxed);
+        let start = Instant::now();
+        nap(&shared, true);
+        assert!(start.elapsed() < POLL / 4, "waited {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn without_audio_the_nap_lasts() {
+        let shared = shared();
+        let start = Instant::now();
+        nap(&shared, true);
+        assert!(start.elapsed() >= POLL * 3 / 4, "woke after {:?}", start.elapsed());
+        // Playing already: arriving audio is nothing new.
+        shared.last_audio_us.store(now_us().max(1), Relaxed);
+        let start = Instant::now();
+        nap(&shared, false);
+        assert!(start.elapsed() >= POLL * 3 / 4, "woke after {:?}", start.elapsed());
+    }
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

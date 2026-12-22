@@ -877,6 +877,71 @@ fn sender_that_cannot_play_a_microphone_is_sent_none() {
     assert_eq!(sender.heard(), 0);
 }
 
+/// Records 300 frames, which is one 5 ms packet and part of another, pauses for 300 ms (a
+/// device that stalled), then records on in 10 ms blocks.
+struct StallingMic(u32);
+
+impl InputBackend for StallingMic {
+    fn devices(&self) -> Result<Vec<String>> {
+        Ok(vec!["Stalling mic".into()])
+    }
+    fn open(&self, _device: Option<&str>, mut writer: MicWriter) -> Result<OpenInput> {
+        let rate = self.0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::spawn(move || {
+            let us = |frames: usize| frames as u64 * 1_000_000 / rate as u64;
+            let start = now_us();
+            for i in 0..3 {
+                writer.write(&[0.5f32; 100], 1, start + us(i * 100));
+            }
+            thread::sleep(Duration::from_millis(300));
+            let (mut next, resumed) = (Instant::now(), now_us());
+            let block = rate as usize / 100;
+            for i in 0.. {
+                if stopped.load(SeqCst) {
+                    return;
+                }
+                writer.write(&vec![0.5f32; block], 1, resumed + us(i * block));
+                next += Duration::from_millis(10);
+                wait_until(next);
+            }
+        });
+        let info = InputInfo { device: "Stalling mic".into(), sample_rate: rate, channels: 1 };
+        Ok(OpenInput::new(info, Box::new(Running(stop)), Arc::default()))
+    }
+}
+
+#[test]
+fn sound_from_before_a_microphone_stall_is_not_timed_as_after_it() {
+    // At 44.1 kHz the sound also passes through the resampler, which holds some of it back.
+    for rate in [48_000, 44_100] {
+        let sender = FakeSender::start(true);
+        let mic = Arc::new(StallingMic(rate));
+        let settings = ReceiverSettings { microphone: true, ..receiver_settings() };
+        let _receiver = Receiver::start_with_microphone(
+            Source::Address(sender.addr.to_string()),
+            settings,
+            Arc::new(Speaker::default()),
+            mic,
+        )
+        .unwrap();
+        wait_for("sound after the stall", || sender.heard() >= 40);
+        let mut times: Vec<_> = sender
+            .heard
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| (h.header.sequence, h.header.capture_us))
+            .collect();
+        times.sort();
+        let stall = times.windows(2).position(|w| w[1].1 - w[0].1 > 100_000).expect("a stall");
+        // 300 frames fill one packet. A second one timed before the stall would hold sound
+        // from after it.
+        assert!(stall < 1, "{rate} Hz: {} packets before the stall: {times:?}", stall + 1);
+    }
+}
+
 const CABLE: &str = "CABLE Input (VB-Audio Virtual Cable)";
 
 /// A sender whose computer has VB-CABLE installed, or not.
