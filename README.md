@@ -241,8 +241,10 @@ On a Mac, create the app and disk image with:
 bash packaging/macos/package.sh target/release/audio_sender arm64
 ```
 
-GitHub Actions builds and tests Windows x64, macOS arm64 and macOS x64. Pushing a tag such as
-`v0.2.0` creates a draft release with all downloads.
+GitHub Actions builds and tests Windows x64 and macOS x64, and builds the macOS arm64 disk image
+on the same Intel runner, so the downloads never wait for an Apple silicon runner. A separate job
+tests on Apple silicon and starts that disk image when GitHub has a runner free. Pushing a tag
+such as `v0.2.0` creates a draft release with all downloads, without waiting for that job.
 
 ---
 
