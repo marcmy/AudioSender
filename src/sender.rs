@@ -204,7 +204,11 @@ fn control(shared: &Shared, socket: &UdpSocket, stream_id: u32) {
                         log::info!("Receiver {from}: {change:?}");
                         changed = true;
                     }
-                    if let ClientMessage::Hello { session, codec, client_us } = message {
+                    // A receiver without a place in the list waits, rather than seeming connected.
+                    let admitted = sessions.has_receiver(from);
+                    if let (ClientMessage::Hello { session, codec, client_us }, true) =
+                        (message, admitted)
+                    {
                         let reply = welcome(shared, stream_id, session, codec, client_us);
                         let n = reply.encode(&mut buf);
                         let _ = socket.send_to(&buf[..n], from);

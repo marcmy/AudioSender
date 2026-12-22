@@ -9,6 +9,7 @@ use audio_sender::audio::playout::{playout, PlayoutShared, RingWriter};
 use audio_sender::audio::types::FrameDuration;
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::*;
+use audio_sender::network::session::MAX_SESSIONS;
 use audio_sender::receiver::{Receiver, ReceiverSettings, ReceiverStatus, Source};
 use audio_sender::sender::{Sender, SenderOptions, SenderSettings};
 use audio_sender::time::now_us;
@@ -654,4 +655,26 @@ fn sound_returns_after_a_long_outage() {
     thread::sleep(Duration::from_millis(500));
     let buffered = receiver.status().playout.buffered_ms;
     assert!(buffered < 100.0, "the outage must not leave a backlog, but {buffered} ms remain");
+}
+
+#[test]
+fn full_sender_does_not_pretend_to_accept_another_receiver() {
+    // Without a welcome the receiver keeps trying, instead of showing Connected with no sound.
+    let sender = start_sender(&Arc::new(Tone::default()));
+    let welcomed = |session: u64| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut buf = [0u8; 2048];
+        let n = ClientMessage::Hello { session, codec: None, client_us: 1 }.encode(&mut buf);
+        socket.send_to(&buf[..n], sender.local_addr()).unwrap();
+        while let Ok((n, _)) = socket.recv_from(&mut buf) {
+            if let Some(ServerMessage::Welcome(_)) = ServerMessage::decode(&buf[..n]) {
+                return (socket, true);
+            }
+        }
+        (socket, false)
+    };
+    let admitted: Vec<_> = (1..=MAX_SESSIONS as u64).map(welcomed).collect();
+    assert!(admitted.iter().all(|(_, welcomed)| *welcomed));
+    assert!(!welcomed(1000).1);
 }

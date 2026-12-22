@@ -53,10 +53,19 @@ pub struct Config {
     pub auto_start_client: bool,
     pub show_console: bool,
 
-    /// Replaced by `capture_device`; only read.
-    #[serde(skip_serializing)]
+    // For 0.1.0, which cannot read the file without these and then replaces it with defaults.
+    /// 0.1.0's position in its device list, replaced by `capture_device`. Written back as found.
+    /// Missing in files of earlier 0.2.0 builds.
+    #[serde(default)]
     pub last_device_index: Option<usize>,
+    pub auto_connect: bool,
+    /// [`CONFIG_VERSION`] in files of this version. 0.1.0 drops it when it saves.
+    #[serde(default)]
+    pub config_version: u32,
 }
+
+/// Files without it come from 0.1.0, or from an earlier 0.2.0 build.
+pub const CONFIG_VERSION: u32 = 2;
 
 impl Default for Config {
     fn default() -> Self {
@@ -85,7 +94,9 @@ impl Default for Config {
             auto_start_server: false,
             auto_start_client: false,
             show_console: false,
-            last_device_index: None,
+            last_device_index: Some(0),
+            auto_connect: false,
+            config_version: CONFIG_VERSION,
         }
     }
 }
@@ -138,11 +149,20 @@ impl Config {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// Turns the device number stored by 0.1.0 into a name. Returns whether anything changed.
+    /// Turns the device number stored by 0.1.0 into a name, the first time this version reads
+    /// a file. Returns whether anything changed.
     pub fn migrate_device_index(&mut self, devices: &[String]) -> bool {
-        let Some(index) = self.last_device_index.take() else { return false };
-        if index > 0 && self.capture_device.is_none() {
-            self.capture_device = devices.get(index).cloned();
+        if self.config_version >= CONFIG_VERSION {
+            return false;
+        }
+        self.config_version = CONFIG_VERSION;
+        // 0.1.0 always wrote the number and sent that device, the first one included.
+        match self.last_device_index {
+            Some(index) if self.capture_device.is_none() => {
+                self.capture_device = devices.get(index).cloned();
+            }
+            Some(_) => {}
+            None => self.last_device_index = Some(0),
         }
         true
     }

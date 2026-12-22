@@ -122,3 +122,37 @@ fn receiver_count_is_bounded() {
     }
     assert_eq!(addrs(&s).len(), MAX_SESSIONS);
 }
+
+#[test]
+fn receiver_moving_onto_an_address_takes_it_over() {
+    // Session 2 left without a word; session 1 now has its address.
+    let mut s = Sessions::new();
+    s.on_message(&hello(1), port(5000), 0);
+    s.on_message(&hello(2), port(6000), 0);
+    assert_eq!(s.on_message(&hello(1), port(6000), S), Change::Updated);
+    assert_eq!(addrs(&s), [port(6000)], "one stream there, not two");
+}
+
+#[test]
+fn departed_legacy_receivers_make_room_for_new_ones() {
+    // 0.1.0 receivers never say goodbye, so the oldest one gives way when the list is full.
+    let mut s = Sessions::new();
+    for i in 0..MAX_SESSIONS as u8 {
+        let legacy = SocketAddr::new(format!("10.0.1.{i}").parse().unwrap(), 5000);
+        s.on_message(&ClientMessage::LegacyHello, legacy, i as u64 * S);
+    }
+    assert_eq!(s.on_message(&hello(1), port(7000), 100 * S), Change::Added);
+    assert!(s.has_receiver(port(7000)));
+    assert!(!s.has_receiver(addr("10.0.1.0:5000")), "the oldest legacy receiver went");
+    assert_eq!(s.len(), MAX_SESSIONS);
+}
+
+#[test]
+fn current_receivers_are_never_displaced() {
+    let mut s = Sessions::new();
+    for i in 0..MAX_SESSIONS as u64 {
+        s.on_message(&hello(i), port(5000 + i as u16), 0);
+    }
+    assert_eq!(s.on_message(&hello(99), port(7000), S), Change::None);
+    assert!(!s.has_receiver(port(7000)));
+}

@@ -45,10 +45,67 @@ fn device_index_becomes_a_name_once() {
 }
 
 #[test]
-fn first_device_of_0_1_0_means_system_default() {
+fn first_device_of_0_1_0_is_kept() {
+    // 0.1.0 sent the first listed device, which need not be the default.
     let mut c = Config::parse("last_device_index = 0").unwrap();
+    c.migrate_device_index(&["Speakers".to_string(), "Headset".to_string()]);
+    assert_eq!(c.capture_device.as_deref(), Some("Speakers"));
+}
+
+#[test]
+fn system_default_chosen_in_an_earlier_0_2_0_stays() {
+    // Earlier 0.2.0 builds wrote neither the device number nor a version.
+    let mut c = Config::parse("last_mode = \"server\"\nlast_volume = 0.5").unwrap();
     c.migrate_device_index(&["Speakers".to_string()]);
     assert_eq!(c.capture_device, None);
+    let mut reloaded = Config::parse(&c.to_toml().unwrap()).unwrap();
+    assert!(!reloaded.migrate_device_index(&["Speakers".to_string()]));
+    assert_eq!(reloaded.capture_device, None);
+}
+
+/// What 0.1.0 needs to read the file. It rewrites the file with defaults when it cannot.
+#[derive(serde::Deserialize)]
+#[allow(dead_code)]
+struct ReadBy0_1_0 {
+    server_name: String,
+    buffer_size_ms: u32,
+    bitrate_kbps: u32,
+    start_with_windows: bool,
+    start_minimized: bool,
+    last_mode: String,
+    last_device_index: usize,
+    last_server_ip: String,
+    last_volume: f32,
+    last_window_pos: Option<(f32, f32)>,
+    last_window_size: Option<(f32, f32)>,
+    auto_connect: bool,
+    auto_start_server: bool,
+    auto_start_client: bool,
+    show_console: bool,
+}
+
+#[test]
+fn saved_file_stays_readable_by_0_1_0() {
+    let devices = ["Speakers", "Monitor", "Headset"].map(String::from);
+    let mut c = Config::parse(OLD).unwrap();
+    c.migrate_device_index(&devices);
+    c.capture_device = Some("Monitor".into());
+    let old: ReadBy0_1_0 = toml::from_str(&c.to_toml().unwrap()).expect("0.1.0 can read it");
+    assert_eq!((old.last_mode.as_str(), old.last_server_ip.as_str()), ("client", "192.168.1.50"));
+    assert!(old.auto_start_client);
+    assert_eq!(old.last_device_index, 2, "as 0.1.0 left it");
+    let fresh: ReadBy0_1_0 = toml::from_str(&Config::default().to_toml().unwrap()).unwrap();
+    assert_eq!(fresh.last_device_index, 0);
+}
+
+#[test]
+fn file_rewritten_by_0_1_0_is_taken_over_again() {
+    // 0.1.0 keeps only its own fields when it saves, so the version marker goes as well.
+    let devices = ["Speakers", "Monitor", "Headset"].map(String::from);
+    let rewritten = OLD.replace("last_device_index = 2", "last_device_index = 1");
+    let mut back = Config::parse(&rewritten).unwrap();
+    assert!(back.migrate_device_index(&devices));
+    assert_eq!(back.capture_device.as_deref(), Some("Monitor"));
 }
 
 #[test]
