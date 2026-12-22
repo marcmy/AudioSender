@@ -53,7 +53,7 @@ impl CaptureBackend for Tone {
 }
 
 impl CaptureSource for ToneSource {
-    fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32])) -> Result<Capture> {
+    fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32], u64)) -> Result<Capture> {
         if self.fail_once.swap(false, SeqCst) {
             anyhow::bail!("device unplugged");
         }
@@ -66,7 +66,7 @@ impl CaptureSource for ToneSource {
             })
             .collect();
         self.frame += 480;
-        sink(&block);
+        sink(&block, now_us());
         Ok(Capture::Audio)
     }
 }
@@ -434,17 +434,18 @@ impl CaptureBackend for Clicks {
 }
 
 impl CaptureSource for ClickSource {
-    fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32])) -> Result<Capture> {
+    fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32], u64)) -> Result<Capture> {
         self.next += Duration::from_millis(10);
         wait_until(self.next);
         let mut block = [0f32; 960];
         self.blocks += 1;
+        let now = now_us();
         if self.blocks % 50 == 0 {
             // 16 loud samples at the very start of the block.
             block[..32].fill(0.8);
-            self.sent.lock().unwrap().push(now_us());
+            self.sent.lock().unwrap().push(now);
         }
-        sink(&block);
+        sink(&block, now);
         Ok(Capture::Audio)
     }
 }
@@ -677,4 +678,119 @@ fn full_sender_does_not_pretend_to_accept_another_receiver() {
     let admitted: Vec<_> = (1..=MAX_SESSIONS as u64).map(welcomed).collect();
     assert!(admitted.iter().all(|(_, welcomed)| *welcomed));
     assert!(!welcomed(1000).1);
+}
+
+/// Hands over 10 ms blocks whose first sample, the sound system says, was captured 60 ms ago.
+struct Delayed;
+
+struct DelayedSource(Instant);
+
+impl CaptureBackend for Delayed {
+    fn devices(&self) -> Result<Vec<String>> {
+        Ok(vec!["Delayed".into()])
+    }
+    fn open(&self, _device: Option<&str>) -> Result<Box<dyn CaptureSource>> {
+        Ok(Box::new(DelayedSource(Instant::now())))
+    }
+}
+
+impl CaptureSource for DelayedSource {
+    fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32], u64)) -> Result<Capture> {
+        self.0 += Duration::from_millis(10);
+        thread::sleep(self.0.saturating_duration_since(Instant::now()));
+        sink(&[0.25f32; 960], now_us().saturating_sub(60_000));
+        Ok(Capture::Audio)
+    }
+}
+
+#[test]
+fn packets_carry_the_capture_time_the_sound_system_reports() {
+    // Not when the sender got the sound: it may have waited in the sound system's queue.
+    // The shared clock starts at 0; it has to have run longer than that delay.
+    while now_us() < 100_000 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let options = SenderOptions {
+        name: "test".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        announce: false,
+    };
+    let sender = Sender::start(options, sender_settings(), Arc::new(Delayed)).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut buf = [0u8; 2048];
+    let n = ClientMessage::Hello { session: 1, codec: None, client_us: 1 }.encode(&mut buf);
+    socket.send_to(&buf[..n], sender.local_addr()).unwrap();
+    let mut ages = vec![];
+    while ages.len() < 40 {
+        let (n, _) = socket.recv_from(&mut buf).expect("audio");
+        if let Some(ServerMessage::Audio { header, .. }) = ServerMessage::decode(&buf[..n]) {
+            // The test and the sender share one clock.
+            ages.push(now_us().saturating_sub(header.capture_us) as f64 / 1000.0);
+        }
+    }
+    // 55 or 60 ms for the two packets of each block, plus Opus' own delay and the network.
+    assert!(ages.iter().all(|a| (52.0..80.0).contains(a)), "{ages:?}");
+}
+
+/// Hands over 100 frames at a time: +0.5 from the first device it opens, which then fails
+/// after 500 frames (two 5 ms packets and a part), -0.5 from any device after that.
+struct Levels(AtomicU32);
+
+struct LevelsSource {
+    level: f32,
+    reads: u32,
+    fails: bool,
+}
+
+impl CaptureBackend for Levels {
+    fn devices(&self) -> Result<Vec<String>> {
+        Ok(vec!["Levels".into()])
+    }
+    fn open(&self, _device: Option<&str>) -> Result<Box<dyn CaptureSource>> {
+        let first = self.0.fetch_add(1, SeqCst) == 0;
+        let level = if first { 0.5 } else { -0.5 };
+        Ok(Box::new(LevelsSource { level, reads: 0, fails: first }))
+    }
+}
+
+impl CaptureSource for LevelsSource {
+    fn read(&mut self, _timeout: Duration, sink: &mut dyn FnMut(&[f32], u64)) -> Result<Capture> {
+        if self.fails && self.reads == 5 {
+            anyhow::bail!("device unplugged");
+        }
+        self.reads += 1;
+        thread::sleep(Duration::from_millis(2));
+        sink(&[self.level; 200], now_us());
+        Ok(Capture::Audio)
+    }
+}
+
+#[test]
+fn sound_from_a_capture_that_ended_is_not_joined_to_the_next() {
+    let options = SenderOptions {
+        name: "test".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        announce: false,
+    };
+    let settings = SenderSettings { codec: Codec::Pcm16, ..sender_settings() };
+    let sender = Sender::start(options, settings, Arc::new(Levels(AtomicU32::new(0)))).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut buf = [0u8; 2048];
+    let hello = ClientMessage::Hello { session: 1, codec: Some(Codec::Pcm16), client_us: 1 };
+    let n = hello.encode(&mut buf);
+    socket.send_to(&buf[..n], sender.local_addr()).unwrap();
+    let mut packets = vec![];
+    while packets.len() < 4 {
+        let (n, _) = socket.recv_from(&mut buf).expect("audio");
+        if let Some(ServerMessage::Audio { header, payload }) = ServerMessage::decode(&buf[..n]) {
+            let mut samples = [0f32; 4096];
+            let count = audio_sender::audio::codec::decode_pcm16(payload, &mut samples);
+            packets.push((header.sequence, samples[..count].to_vec()));
+        }
+    }
+    let positive = |p: &[f32]| p.iter().filter(|s| **s > 0.0).count();
+    let kinds: Vec<_> = packets.iter().map(|(seq, p)| (*seq, positive(p), p.len())).collect();
+    assert!(packets.iter().all(|(_, p)| [0, p.len()].contains(&positive(p))), "{kinds:?}");
 }

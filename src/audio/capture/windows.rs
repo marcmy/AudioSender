@@ -6,7 +6,8 @@
 
 use super::{Capture, CaptureBackend, CaptureSource};
 use crate::audio::types::{CHANNELS, SAMPLE_RATE};
-use crate::audio::unique_labels;
+use crate::audio::{find_device, unique_labels};
+use crate::time::now_us;
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 use windows::core::{Owned, PWSTR};
@@ -14,6 +15,7 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 /// Room for a delayed capture thread, in units of 100 ns. Adds no latency, because data is read
@@ -93,6 +95,8 @@ struct Loopback {
     capture: IAudioCaptureClient,
     ready: Owned<HANDLE>,
     silence: Vec<f32>,
+    /// Of the performance counter, which WASAPI's timestamps count.
+    frequency: i64,
     enumerator: IMMDeviceEnumerator,
     /// Set when following the system default.
     default_id: Option<String>,
@@ -107,10 +111,10 @@ impl Loopback {
         let enumerator = enumerator()?;
         let (device, default_id) = match name {
             Some(name) => {
-                let found = render_devices(&enumerator)?.into_iter().find(|d| d.0 == name);
+                let found = find_device(render_devices(&enumerator)?, name);
                 let found =
                     found.with_context(|| format!("Audio device '{name}' is not available"))?;
-                (found.1, None)
+                (found, None)
             }
             None => {
                 let (id, device) =
@@ -145,12 +149,15 @@ impl Loopback {
             let ready = Owned::new(CreateEventW(None, false, false, None)?);
             client.SetEventHandle(*ready)?;
             let capture = client.GetService()?;
+            let mut frequency = 0;
+            QueryPerformanceFrequency(&mut frequency)?;
             client.Start()?;
             Ok(Self {
                 client,
                 capture,
                 ready,
                 silence: vec![],
+                frequency,
                 enumerator,
                 default_id,
                 next_check: Instant::now() + DEFAULT_CHECK_INTERVAL,
@@ -170,7 +177,7 @@ impl Loopback {
 }
 
 impl CaptureSource for Loopback {
-    fn read(&mut self, timeout: Duration, sink: &mut dyn FnMut(&[f32])) -> Result<Capture> {
+    fn read(&mut self, timeout: Duration, sink: &mut dyn FnMut(&[f32], u64)) -> Result<Capture> {
         if self.default_moved() {
             return Ok(Capture::DeviceChanged);
         }
@@ -183,13 +190,32 @@ impl CaptureSource for Loopback {
             }
             while self.capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
-                self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let mut position = 0u64;
+                self.capture.GetBuffer(
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    None,
+                    Some(&mut position),
+                )?;
+                let (now, counter) = (now_us(), counter_100ns(self.frequency));
+                // Waiting in the device's buffer is part of the latency, so the time the sound
+                // was captured counts, not the time it is read. The first frame is at least as
+                // old as the packet is long. Where the timestamp says it is older, it was read
+                // late. Some loopback drivers stamp the end of the packet instead (one packet
+                // in the future), which leaves the packet's length as the estimate.
+                let reliable = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
+                let duration_us = frames as u64 * 1_000_000 / SAMPLE_RATE as u64;
+                let at_least = now.saturating_sub(duration_us);
+                let captured = captured_at(now, counter, position)
+                    .filter(|_| reliable)
+                    .map_or(at_least, |stamped| stamped.min(at_least));
                 let samples = frames as usize * CHANNELS;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     self.silence.resize(samples, 0.0);
-                    sink(&self.silence);
+                    sink(&self.silence, captured);
                 } else {
-                    sink(std::slice::from_raw_parts(data as *const f32, samples));
+                    sink(std::slice::from_raw_parts(data as *const f32, samples), captured);
                 }
                 self.capture.ReleaseBuffer(frames)?;
                 result = Capture::Audio;
@@ -202,5 +228,44 @@ impl CaptureSource for Loopback {
 impl Drop for Loopback {
     fn drop(&mut self) {
         let _ = unsafe { self.client.Stop() };
+    }
+}
+
+/// When the first frame of a packet was captured, on the clock of [`now_us`], from the
+/// performance counter position WASAPI gives (100 ns units) and the counter now, read
+/// together with `now_us`. `None` where the position cannot be right.
+fn captured_at(now_us: u64, counter_now_100ns: u64, position_100ns: u64) -> Option<u64> {
+    let age_us = counter_now_100ns.checked_sub(position_100ns)? / 10;
+    // Anything older would long since have overflowed the device's buffer.
+    if position_100ns == 0 || age_us > 1_000_000 {
+        return None;
+    }
+    now_us.checked_sub(age_us)
+}
+
+/// The performance counter now, in 100 ns units.
+fn counter_100ns(frequency: i64) -> u64 {
+    let mut count = 0;
+    // Cannot fail since Windows XP.
+    let _ = unsafe { QueryPerformanceCounter(&mut count) };
+    (count as i128 * 10_000_000 / frequency.max(1) as i128) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::captured_at;
+
+    #[test]
+    fn capture_time_is_how_long_ago_the_counter_says() {
+        // 25 ms before the counter read now.
+        assert_eq!(captured_at(1_000_000, 90_000_000, 89_750_000), Some(975_000));
+    }
+
+    #[test]
+    fn impossible_positions_are_not_believed() {
+        assert_eq!(captured_at(1_000_000, 90_000_000, 0), None, "not given");
+        assert_eq!(captured_at(1_000_000, 90_000_000, 90_100_000), None, "in the future");
+        assert_eq!(captured_at(1_000_000, 90_000_000, 70_000_000), None, "two seconds old");
+        assert_eq!(captured_at(10_000, 90_000_000, 89_750_000), None, "before the clock began");
     }
 }

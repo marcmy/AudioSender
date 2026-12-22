@@ -34,7 +34,7 @@ fn play_changing(
     let (mut heard, mut buf) = (vec![], vec![0f32; 960]);
     for block in 0..200u64 {
         let t = block * 10_000;
-        if let Some((at, frame)) = change.filter(|c| c.0 == block) {
+        if let Some((_, frame)) = change.filter(|c| c.0 == block) {
             packetizer.apply(PacketizerSettings { frame, ..settings }).unwrap();
         }
         let pcm: Vec<f32> = (block * 480..(block + 1) * 480)

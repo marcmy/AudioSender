@@ -24,12 +24,14 @@ fn main() {
                 ..Default::default()
             }
             .run();
+            // Seconds counted: the simulation records whole seconds only.
+            let counted = r.seconds.len().clamp(10, 300) - 10;
             println!(
                 "| {} | {:.1} ms | {safety_ms} ms | {:.1} ms | {:.1} | {:.0} ms |",
                 net.name,
                 callback_frames as f32 / 48.0,
                 r.latency(60, 300),
-                r.underruns(10, 300) as f32 / 290.0 * 60.0,
+                r.underruns(10, 300) as f32 / counted.max(1) as f32 * 60.0,
                 r.max_buffered_ms,
             );
         }

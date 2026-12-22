@@ -48,6 +48,10 @@ impl Framer {
         *self = Self { sequence: self.sequence, ..Self::new(samples) };
     }
 
+    fn discard_partial(&mut self) {
+        self.pending.clear();
+    }
+
     /// Calls `f(samples, sequence, capture_us)` for every complete packet.
     fn push(
         &mut self,
@@ -124,6 +128,13 @@ impl Packetizer {
         }
         self.settings = settings;
         Ok(())
+    }
+
+    /// Forgets sound that has not filled a packet yet, from a capture that ended. Keeps the
+    /// stream and its sequence, so that the next capture continues the same stream.
+    pub fn discard_partial(&mut self) {
+        self.opus.discard_partial();
+        self.pcm.discard_partial();
     }
 
     /// Feeds interleaved stereo whose first sample was captured at `capture_us`, and calls

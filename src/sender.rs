@@ -323,11 +323,11 @@ fn capture(
                     shared.set_error(Some(e.to_string()));
                 }
             }
-            let result = source.read(CAPTURE_POLL, &mut |block| {
+            let result = source.read(CAPTURE_POLL, &mut |block, captured| {
                 let peak = block.iter().fold(0f32, |a, b| a.max(b.abs()));
                 // Positive floats order like their bit patterns.
                 shared.peak.fetch_max(peak.to_bits(), Relaxed);
-                let sent = packetizer.push(block, now_us(), formats, |kind, datagram| {
+                let sent = packetizer.push(block, captured, formats, |kind, datagram| {
                     for t in targets.iter().filter(|t| receives(t, kind)) {
                         // A receiver that cannot be reached expires on its own.
                         if socket.send_to(datagram, t.addr).is_ok() {
@@ -354,5 +354,7 @@ fn capture(
                 }
             }
         }
+        // The next capture's sound does not continue it.
+        packetizer.discard_partial();
     }
 }
