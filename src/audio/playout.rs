@@ -68,7 +68,7 @@ pub struct PlayoutShared {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayoutStats {
-    /// Measured: from the sender's operating system handing over a sample to this computer's
+    /// Measured: from the capture of a sample on the sender to this computer's
     /// output device accepting it. `None` until the clocks are aligned.
     pub software_latency_ms: Option<f32>,
     /// As reported by the output device, not measured. Includes Bluetooth only if the operating

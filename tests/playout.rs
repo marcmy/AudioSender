@@ -16,7 +16,8 @@ fn wired_lan_stays_low_latency_without_underruns() {
     let r = Sim { seconds: 120.0, ..Default::default() }.run();
     assert_eq!(r.underruns(2, 120), 0);
     let latency = r.latency(30, 120);
-    assert!(latency < 10.0, "steady latency {latency} ms");
+    // Includes the 10 ms the sender takes to collect a capture batch.
+    assert!(latency < 20.0, "steady latency {latency} ms");
 }
 
 #[test]
@@ -52,7 +53,7 @@ fn buffer_shrinks_again_when_the_network_recovers() {
         Sim { net: WIFI_BUSY, seconds: 300.0, switch: Some((30.0, WIRED)), ..Default::default() }
             .run();
     let (during, after) = (r.latency(15, 30), r.latency(260, 300));
-    assert!(during > 15.0 && after < 10.0, "{during} -> {after}");
+    assert!(during > 25.0 && after < 20.0, "{during} -> {after}");
 }
 
 #[test]

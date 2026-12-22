@@ -80,9 +80,10 @@ impl Drop for ToneSource {
 /// Runs the playout callback every 5 ms on a thread and remembers what came out.
 #[derive(Default)]
 struct Speaker {
-    opened: Arc<AtomicU32>,
     names: Mutex<Vec<Option<String>>>,
-    peak: Arc<AtomicU32>,
+    /// Loudest sample of the last callback, of each output opened so far. An output that
+    /// failed or froze keeps its last value, so sound from a replacement is told apart.
+    peaks: Arc<Mutex<Vec<f32>>>,
     /// Makes the running device report an error.
     break_it: Arc<AtomicBool>,
     /// Makes the running device stop calling back without an error.
@@ -107,14 +108,18 @@ impl OutputBackend for Speaker {
         _buffer_frames: Option<u32>,
         shared: Arc<PlayoutShared>,
     ) -> Result<(RingWriter, OpenOutput)> {
-        self.opened.fetch_add(1, SeqCst);
         self.names.lock().unwrap().push(device.map(str::to_owned));
         let (writer, mut out) = playout(shared, 48_000);
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let (stopped, failed) = (stop.clone(), failure.clone());
-        let (peak, break_it, freeze_it) =
-            (self.peak.clone(), self.break_it.clone(), self.freeze_it.clone());
+        let (peaks, break_it, freeze_it) =
+            (self.peaks.clone(), self.break_it.clone(), self.freeze_it.clone());
+        let generation = {
+            let mut peaks = peaks.lock().unwrap();
+            peaks.push(0.0);
+            peaks.len() - 1
+        };
         thread::spawn(move || {
             let mut next = Instant::now();
             let mut buf = [0f32; 480];
@@ -130,7 +135,7 @@ impl OutputBackend for Speaker {
                 }
                 out.render(&mut buf, 2, now_us(), 7_000);
                 let loudest = buf.iter().fold(0f32, |a, b| a.max(b.abs()));
-                peak.store(loudest.to_bits(), SeqCst);
+                peaks.lock().unwrap()[generation] = loudest;
             }
         });
         let info = OutputInfo { device: "Speaker".into(), sample_rate: 48_000, channels: 2 };
@@ -139,8 +144,18 @@ impl OutputBackend for Speaker {
 }
 
 impl Speaker {
+    /// Loudest sample of the newest output's last callback.
+    fn peak(&self) -> f32 {
+        self.peaks.lock().unwrap().last().copied().unwrap_or(0.0)
+    }
+
     fn is_playing(&self) -> bool {
-        f32::from_bits(self.peak.load(SeqCst)) > 0.4
+        self.peak() > 0.4
+    }
+
+    /// Whether the `n`th output opened, counting from 1, is the newest and plays.
+    fn plays_through(&self, n: usize) -> bool {
+        self.peaks.lock().unwrap().len() == n && self.is_playing()
     }
 }
 
@@ -236,7 +251,7 @@ fn volume_works_while_playing() {
     let receiver = start_receiver(sender.local_addr(), &speaker);
     wait_for("sound", || speaker.is_playing());
     receiver.update(ReceiverSettings { volume: 0.0, ..receiver_settings() });
-    wait_for("silence", || f32::from_bits(speaker.peak.load(SeqCst)) < 0.001);
+    wait_for("silence", || speaker.peak() < 0.001);
     assert!(connected(&receiver.status()));
 }
 
@@ -304,7 +319,7 @@ fn output_device_failure_is_recovered() {
     let _receiver = start_receiver(sender.local_addr(), &speaker);
     wait_for("sound", || speaker.is_playing());
     speaker.break_it.store(true, SeqCst);
-    wait_for("output reopened", || speaker.opened.load(SeqCst) == 2 && speaker.is_playing());
+    wait_for("output reopened", || speaker.plays_through(2));
 }
 
 /// After sleep some drivers simply stop asking for audio.
@@ -315,7 +330,7 @@ fn silently_stalled_output_is_restarted() {
     let _receiver = start_receiver(sender.local_addr(), &speaker);
     wait_for("sound", || speaker.is_playing());
     speaker.freeze_it.store(true, SeqCst);
-    wait_for("output reopened", || speaker.opened.load(SeqCst) == 2 && speaker.is_playing());
+    wait_for("output reopened", || speaker.plays_through(2));
 }
 
 #[test]
@@ -327,7 +342,7 @@ fn choosing_another_output_device_reopens_the_stream() {
     let settings =
         ReceiverSettings { output_device: Some("Headphones".into()), ..receiver_settings() };
     receiver.update(settings);
-    wait_for("reopened", || speaker.opened.load(SeqCst) == 2 && speaker.is_playing());
+    wait_for("reopened", || speaker.plays_through(2));
     assert_eq!(*speaker.names.lock().unwrap(), [None, Some("Headphones".into())]);
 }
 
@@ -627,7 +642,9 @@ fn loss_duplicates_and_reordering_are_absorbed() {
     let before = receiver.status();
     let stalls = sleep_counting_stalls(Duration::from_secs(8));
     let after = receiver.status();
-    let interruptions = after.playout.underruns - before.playout.underruns;
+    // Gaps longer than the largest buffer count as outages.
+    let interruptions = (after.playout.underruns + after.playout.outages)
+        - (before.playout.underruns + before.playout.outages);
     println!("{interruptions} interruptions, {stalls} stalls of this computer");
     assert!(interruptions <= 2 + stalls, "{interruptions} interruptions, only {stalls} stalls");
     assert!(after.decoder.lost > before.decoder.lost, "the proxy does drop packets");
@@ -793,4 +810,36 @@ fn sound_from_a_capture_that_ended_is_not_joined_to_the_next() {
     let positive = |p: &[f32]| p.iter().filter(|s| **s > 0.0).count();
     let kinds: Vec<_> = packets.iter().map(|(seq, p)| (*seq, positive(p), p.len())).collect();
     assert!(packets.iter().all(|(_, p)| [0, p.len()].contains(&positive(p))), "{kinds:?}");
+}
+
+/// A device that cannot be opened.
+struct Broken;
+
+impl CaptureBackend for Broken {
+    fn devices(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+    fn open(&self, _device: Option<&str>) -> Result<Box<dyn CaptureSource>> {
+        anyhow::bail!("device unplugged")
+    }
+}
+
+#[test]
+fn stopping_does_not_wait_out_a_retry() {
+    // Starting again right after stopping needs the port, which is released at the end.
+    let options = SenderOptions {
+        name: "test".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        announce: false,
+    };
+    let sender = Sender::start(options, sender_settings(), Arc::new(Broken)).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut buf = [0u8; 256];
+    let n = ClientMessage::Hello { session: 1, codec: None, client_us: 1 }.encode(&mut buf);
+    socket.send_to(&buf[..n], sender.local_addr()).unwrap();
+    // Has a receiver, so it tries the device, fails and waits to try again.
+    thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    drop(sender);
+    assert!(start.elapsed() < Duration::from_millis(250), "{:?}", start.elapsed());
 }

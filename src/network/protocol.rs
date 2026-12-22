@@ -86,7 +86,7 @@ pub struct AudioHeader {
     pub frame_samples: u16,
     pub stream_id: u32,
     pub sequence: u32,
-    /// Sender's clock when the operating system handed over the first sample.
+    /// Sender's clock when the first sample was captured.
     pub capture_us: u64,
 }
 

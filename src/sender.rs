@@ -82,6 +82,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// Waits as long as `time`, or until the sender stops.
+    fn pause(&self, time: Duration) {
+        let plan = self.plan.lock().unwrap();
+        let _ = self.changed.wait_timeout_while(plan, time, |_| !self.stop.load(Relaxed));
+    }
+
     fn plan_changed(&self) {
         self.generation.fetch_add(1, Relaxed);
         self.changed.notify_all();
@@ -179,6 +185,8 @@ impl Sender {
 impl Drop for Sender {
     fn drop(&mut self) {
         self.shared.stop.store(true, Relaxed);
+        // Taken so that a thread about to wait sees the flag or gets the notification.
+        drop(self.shared.plan.lock());
         self.shared.changed.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -301,7 +309,7 @@ fn capture(
             Ok(source) => source,
             Err(e) => {
                 shared.set_error(Some(format!("{e:#}")));
-                thread::sleep(RETRY);
+                shared.pause(RETRY);
                 continue;
             }
         };
@@ -349,7 +357,7 @@ fn capture(
                 Err(e) => {
                     shared.set_error(Some(format!("{e:#}")));
                     drop(source);
-                    thread::sleep(RETRY);
+                    shared.pause(RETRY);
                     break;
                 }
             }

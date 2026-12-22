@@ -133,8 +133,9 @@ The file is `%APPDATA%\AudioSender\AudioSender\config\config.toml` on Windows an
 
 The client shows these numbers separately, because they mean different things:
 
-*   **Measured latency:** From Windows handing a sample to the sender until the receiver hands it
-    to its output device. It covers capture, encoding, network, buffering and decoding. Both
+*   **Measured latency:** From the moment a sample was captured until the receiver hands it to
+    its output device. It covers the wait for Windows to hand over a whole block of sound,
+    encoding, network, buffering and decoding. Both
     clocks are compared over the network; the error is at most half the round-trip time. An
     automated test compares the number with the actual travel time of a click.
 *   **Output device latency:** What the operating system says happens after that. It is **not
@@ -147,7 +148,10 @@ The client shows these numbers separately, because they mean different things:
 ### Measured on one PC
 
 Sender and receiver as two processes on the same Windows 11 PC (Ryzen 7 5800X), so without a real
-network. The sound driver fetches audio every 10 ms, which accounts for most of the time.
+network. The sound driver fetches audio every 10 ms, which accounts for most of the time. These
+were measured from the moment Windows handed a block over. Counted from its capture, as the
+client now does, they would read up to 10 ms higher; that wait was always there, and has not
+been measured again.
 
 | Format | Measured latency | Sender | Receiver |
 |---|---|---|---|
@@ -169,12 +173,13 @@ PCM, default safety margin of 5 ms. Add 2.5 ms for Opus.
 
 | Network | 2.7 ms device period (typical Mac) | 10 ms device period (typical Windows) | Interruptions |
 |---|---|---|---|
-| Wired LAN | 8.7 ms | 16.0 ms | none |
-| Good Wi-Fi | 15.7 ms | 23.2 ms | none |
-| Busy Wi-Fi | 51.5 ms | 48.9 ms | 0.4 per minute |
-| Good Wi-Fi with a 60 ms stall every 5 s | 66.0 ms | 73.1 ms | none |
+| Wired LAN | 18.7 ms | 26.0 ms | none |
+| Good Wi-Fi | 25.7 ms | 33.2 ms | none |
+| Busy Wi-Fi | 58.7 ms | 58.9 ms | 0.2 to 0.4 per minute |
+| Good Wi-Fi with a 60 ms stall every 5 s | 76.0 ms | 83.1 ms | none |
 
-The goal of 10 to 25 ms is therefore realistic on a stable network, and not on a congested one.
+These include the 10 ms the sender waits for each block from Windows. The goal of 10 to 25 ms
+is therefore only just in reach over a cable, and not on Wi-Fi.
 
 ### Getting it lower
 

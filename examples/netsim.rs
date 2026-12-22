@@ -6,9 +6,7 @@ use common::*;
 
 fn main() {
     println!("5 simulated minutes each, 5 ms packets, sender clock 50 ppm fast.");
-    println!(
-        "Latency: capture handover to output handover. Interruptions exclude the first 10 s.\n"
-    );
+    println!("Latency: capture to output handover. Interruptions exclude the first 10 s.\n");
     println!(
         "| Network | Device period | Safety | Latency | Interruptions per minute | Worst buffer |"
     );
