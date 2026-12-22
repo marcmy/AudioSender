@@ -194,11 +194,19 @@ fn run(mode: AppMode, config: Config, stats: Stats) -> Result<()> {
     let engine = Engine::start(mode, &config.limited())?;
     let interval = stats.stats.map(|s| Duration::from_secs(s.max(1)));
     let (mut status, mut printed, mut packets) = (String::new(), Instant::now(), 0);
+    let mut microphone = None;
     loop {
         let summary = engine.summary();
         if summary.status != status {
             status.clone_from(&summary.status);
             println!("{status}");
+        }
+        // Also without --stats: someone who asked for the microphone learns why it is silent.
+        if summary.microphone != microphone {
+            if let Some(line) = &summary.microphone {
+                println!("{line}");
+            }
+            microphone = summary.microphone;
         }
         if interval.is_some_and(|i| printed.elapsed() >= i) {
             let rate = (summary.packets - packets) as f64 / printed.elapsed().as_secs_f64();

@@ -4,9 +4,9 @@ use audio_sender::audio::input::{microphone_ring, preferred_microphone};
 #[test]
 fn callback_audio_is_mixed_to_mono_and_timed() {
     let (mut writer, mut reader) = microphone_ring(None);
-    // Two stereo frames, captured at 1 s, then two more 10 ms later.
+    // Two stereo frames, captured at 1 s, then two more right after them.
     writer.write(&[0.2f32, 0.4, 0.6, 0.8], 2, 1_000_000);
-    writer.write(&[1.0f32, 0.0, 0.0, 0.0], 2, 1_010_000);
+    writer.write(&[1.0f32, 0.0, 0.0, 0.0], 2, 1_000_041);
     let mut mono = vec![];
     assert_eq!(reader.read(&mut mono, 48_000), Some(1_000_000));
     let rounded: Vec<f32> = mono.iter().map(|s| (s * 100.0).round() / 100.0).collect();
@@ -38,6 +38,22 @@ fn a_full_ring_drops_whole_blocks_without_shifting_times() {
     assert!(writer.write(&block, 1, 50_000_000));
     mono.clear();
     assert_eq!(reader.read(&mut mono, 48_000), Some(50_000_000));
+}
+
+#[test]
+fn a_gap_in_capture_ends_the_read_so_both_sides_keep_their_times() {
+    // 10 ms blocks at 48 kHz; the third comes 20 ms late, after the sound system lost audio.
+    let (mut writer, mut reader) = microphone_ring(None);
+    let block = vec![0.5f32; 480];
+    for capture_us in [1_000_000, 1_010_000, 1_040_000, 1_050_000] {
+        writer.write(&block, 1, capture_us);
+    }
+    let mut mono = vec![];
+    assert_eq!(reader.read(&mut mono, 48_000), Some(1_000_000));
+    assert_eq!(mono.len(), 960, "the two blocks that belong together");
+    assert_eq!(reader.read(&mut mono, 48_000), Some(1_040_000));
+    assert_eq!(mono.len(), 1920);
+    assert_eq!(reader.read(&mut mono, 48_000), None);
 }
 
 #[test]

@@ -274,7 +274,8 @@ fn control(shared: &Shared, socket: &UdpSocket, stream_id: u32, feed: Feed) {
                         changed = true;
                     }
                     if let ClientMessage::Hello { session, codec, client_us } = message {
-                        let reply = welcome(shared, stream_id, session, codec, client_us);
+                        let admitted = sessions.has_receiver(from);
+                        let reply = welcome(shared, stream_id, session, codec, client_us, admitted);
                         let n = reply.encode(&mut buf);
                         let _ = socket.send_to(&buf[..n], from);
                     }
@@ -360,10 +361,12 @@ fn welcome(
     session: u64,
     codec: Option<Codec>,
     client_us: u64,
+    admitted: bool,
 ) -> Welcome {
     let (default_codec, frame, accepts_microphone) = {
         let plan = shared.plan.lock().unwrap();
-        (plan.settings.codec, plan.settings.frame, plan.settings.play_microphone)
+        // A receiver the sender has no room for would be sending its microphone for nothing.
+        (plan.settings.codec, plan.settings.frame, plan.settings.play_microphone && admitted)
     };
     let codec = codec.unwrap_or(default_codec);
     let samples = match codec {

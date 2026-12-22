@@ -144,8 +144,15 @@ Good to know:
 *   **The Mac's own microphone is used by default.** Using a Bluetooth headset's microphone
     switches the headset to call mode, which plays everything, game sound included, in telephone
     quality. Choose another microphone in the list under the checkbox if you want to.
-*   **One microphone at a time.** If several clients send one, the server plays the first and
-    switches when it has been quiet for two seconds.
+*   **One microphone at a time.** If several clients send one, the server plays the first. A
+    client sends packets all the time while **Send microphone** is ticked, also while you are
+    silent, so another client takes over only when that box is cleared on the first one (or it
+    disconnects): two seconds without microphone packets.
+*   **For a network you trust.** Nothing is encrypted or signed. Any computer that connects
+    to the server as a client can also put sound into CABLE Output, and a client that finds
+    its server automatically sends its microphone to whichever server answers. On a network
+    shared with strangers, type the server's IP address on the client, and turn off **Play
+    microphones that receivers send** on servers that don't need it.
 *   **Latency:** about 30 ms from microphone to CABLE Input, measured with simulated devices on
     one PC, using 64 kbit/s Opus. Decoding it costs the PC 0.15 % of one core.
 *   **The server shows** whose microphone it plays and where, or why it cannot (for example when

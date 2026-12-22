@@ -140,7 +140,18 @@ pub struct Feed {
 impl Feed {
     /// Audio is about to come: opens the device early, so that none is lost while it starts.
     pub fn expect_audio(&self, now_us: u64) {
-        let _ = self.shared.last_audio_us.compare_exchange(0, now_us, Relaxed, Relaxed);
+        if self.shared.last_audio_us.compare_exchange(0, now_us, Relaxed, Relaxed).is_ok() {
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// Notes that audio arrived. Wakes the output thread if it has no device for it, so that it
+    /// opens one at once rather than at its next look.
+    fn on_arrival(&self, now_us: u64) {
+        let before = self.shared.last_audio_us.swap(now_us, Relaxed);
+        if before == 0 || now_us.saturating_sub(before) > IDLE_US {
+            self.shared.changed.notify_all();
+        }
     }
 
     /// `capture_us` is when the audio was captured, on our clock, if known.
@@ -151,13 +162,13 @@ impl Feed {
         now_us: u64,
         capture_us: Option<i64>,
     ) {
-        self.shared.last_audio_us.store(now_us, Relaxed);
+        self.on_arrival(now_us);
         self.connect();
         self.decoder.on_audio(header, payload, now_us, capture_us);
     }
 
     pub fn on_legacy_audio(&mut self, sequence: u32, payload: &[u8], now_us: u64) {
-        self.shared.last_audio_us.store(now_us, Relaxed);
+        self.on_arrival(now_us);
         self.connect();
         self.decoder.on_legacy_audio(sequence, payload, now_us);
     }

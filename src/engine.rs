@@ -8,7 +8,7 @@ use crate::network::protocol::{Codec, STREAM_PORT};
 use crate::network::socket::stream_socket;
 use crate::platform::instance;
 use crate::receiver::{MicrophoneState, MicrophoneStatus, Receiver, ReceiverStatus};
-use crate::sender::{Sender, SenderOptions, SenderStatus};
+use crate::sender::{MicrophonePlayback, Sender, SenderOptions, SenderStatus};
 use anyhow::Result;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -31,6 +31,9 @@ pub struct Summary {
     pub status: String,
     /// One fact per line.
     pub details: Vec<String>,
+    /// What the microphone does, without figures that change all the time: worth telling
+    /// whenever it changes.
+    pub microphone: Option<String>,
     pub packets: u64,
     pub bytes: u64,
 }
@@ -97,16 +100,18 @@ pub fn describe_sender(s: &SenderStatus) -> Summary {
         (None, 1) => (Health::Good, "Streaming to 1 receiver".into()),
         (None, n) => (Health::Good, format!("Streaming to {n} receivers")),
     };
-    let details = s.microphone.iter().map(|m| {
+    let line = |m: &MicrophonePlayback, latency: bool| {
         let what = match (&m.error, &m.output, m.latency_ms) {
             (Some(error), ..) => error.clone(),
-            (None, Some(o), Some(ms)) => format!("{} · {ms:.1} ms measured", o.device),
-            (None, Some(o), None) => o.device.clone(),
+            (None, Some(o), Some(ms)) if latency => format!("{} · {ms:.1} ms measured", o.device),
+            (None, Some(o), _) => o.device.clone(),
             (None, None, _) => "starting…".into(),
         };
         format!("Microphone from {}: {what}", m.from.ip())
-    });
-    Summary { health, status, details: details.collect(), packets: s.packets, bytes: s.bytes }
+    };
+    let details = s.microphone.iter().map(|m| line(m, true)).collect();
+    let microphone = s.microphone.as_ref().map(|m| line(m, false));
+    Summary { health, status, details, microphone, packets: s.packets, bytes: s.bytes }
 }
 
 pub fn describe_receiver(s: &ReceiverStatus) -> Summary {
@@ -129,10 +134,10 @@ pub fn describe_receiver(s: &ReceiverStatus) -> Summary {
         (Some(_), LinkState::Connected) => receiver_details(s),
         _ => vec![],
     };
-    if s.state == LinkState::Connected {
-        details.extend(microphone_line(&s.microphone));
-    }
-    Summary { health, status, details, packets: s.packets, bytes: s.bytes }
+    let microphone =
+        if s.state == LinkState::Connected { microphone_line(&s.microphone) } else { None };
+    details.extend(microphone.clone());
+    Summary { health, status, details, microphone, packets: s.packets, bytes: s.bytes }
 }
 
 fn microphone_line(m: &MicrophoneStatus) -> Option<String> {

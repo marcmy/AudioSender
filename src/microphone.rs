@@ -30,6 +30,8 @@ const ACTIVE_POLL: Duration = Duration::from_millis(100);
 const RETRY: Duration = Duration::from_secs(1);
 /// A microphone that has delivered nothing for this long is opened again.
 const STALL: Duration = Duration::from_secs(2);
+/// Capture times further than this from what the samples before imply follow a gap in capture.
+const GAP_US: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MicrophoneState {
@@ -186,6 +188,8 @@ struct Worker {
     next_attempt: Instant,
     stereo: Vec<f32>,
     status: MicrophoneStatus,
+    /// `status.error` says that sending failed, so it goes once sending works again.
+    send_failed: bool,
 }
 
 impl Worker {
@@ -205,6 +209,7 @@ impl Worker {
             next_attempt: Instant::now(),
             stereo: Vec::with_capacity(16_384),
             status,
+            send_failed: false,
         }
     }
 
@@ -238,20 +243,24 @@ impl Worker {
             if let Some((error, reason)) = close {
                 log::info!("Microphone closed: {reason}");
                 self.active = None;
+                // Sound of this capture must not start the next one, which may go elsewhere.
+                self.packetizer.discard_partial();
                 self.status.input = None;
                 self.status.error = error;
+                self.send_failed = false;
                 self.next_attempt = Instant::now()
                     + if self.status.error.is_some() { RETRY } else { Duration::ZERO };
             }
             if !wanted {
                 self.status.error = None;
+                self.send_failed = false;
             }
 
             if wanted && self.active.is_none() && Instant::now() >= self.next_attempt {
                 self.open(device);
             }
             if let (Some(addr), Some(offset)) = (peer.addr, peer.clock_offset_us) {
-                self.pump(addr, offset);
+                while self.pump(addr, offset) {}
             }
             self.shared.status.lock().unwrap().clone_from(&self.status);
             thread::park_timeout(if self.active.is_some() { ACTIVE_POLL } else { IDLE_POLL });
@@ -266,6 +275,7 @@ impl Worker {
                 let rate = input.info.sample_rate;
                 self.status.input = Some(input.info.clone());
                 self.status.error = None;
+                self.send_failed = false;
                 self.active = Some(Active {
                     input,
                     reader,
@@ -282,21 +292,24 @@ impl Worker {
                     log::warn!("Microphone: {e:#}");
                 }
                 self.status.error = error;
+                self.send_failed = false;
                 self.next_attempt = Instant::now() + RETRY;
             }
         }
     }
 
-    /// Sends whatever the microphone has recorded.
-    fn pump(&mut self, addr: SocketAddr, clock_offset_us: i64) {
-        let Some(a) = &mut self.active else { return };
+    /// Sends one stretch of what the microphone has recorded. Returns false once there is none.
+    fn pump(&mut self, addr: SocketAddr, clock_offset_us: i64) -> bool {
+        let Some(a) = &mut self.active else { return false };
         let rate = a.input.info.sample_rate;
-        let was_empty = a.pending.is_empty();
         let new = a.pending.len();
-        let Some(captured) = a.reader.read(&mut a.pending, rate) else { return };
+        let Some(captured) = a.reader.read(&mut a.pending, rate) else { return false };
         a.last_audio = Instant::now();
-        if was_empty {
-            a.pending_us = captured;
+        // Samples left over from before belong to the time just ahead of the new ones. After a
+        // gap in capture, the times are taken from the new ones again.
+        let left_us = new as u64 * 1_000_000 / rate as u64;
+        if new == 0 || (a.pending_us + left_us).abs_diff(captured) > GAP_US {
+            a.pending_us = captured.saturating_sub(left_us);
         }
         let loudest = a.pending[new..].iter().fold(0f32, |m, s| m.max(s.abs()));
         self.shared.peak.fetch_max(loudest.to_bits(), Relaxed);
@@ -325,22 +338,31 @@ impl Worker {
         a.pending.drain(..used);
         a.pending_us += used as u64 * 1_000_000 / rate as u64;
         if self.stereo.is_empty() {
-            return;
+            return true;
         }
 
         let on_sender_clock = (block_us as i64 + clock_offset_us).max(0) as u64;
         let wanted = Wanted { opus: true, pcm: false, legacy: false };
-        let (socket, status) = (&self.socket, &mut self.status);
+        let (socket, status, send_failed) = (&self.socket, &mut self.status, &mut self.send_failed);
         let result = self.packetizer.push(&self.stereo, on_sender_clock, wanted, |_, packet| {
             status.packets += 1;
-            if let Err(e) = socket.send_to(packet, addr) {
-                if !is_transient(&e) {
+            match socket.send_to(packet, addr) {
+                Ok(_) if *send_failed => {
+                    status.error = None;
+                    *send_failed = false;
+                }
+                Ok(_) => {}
+                Err(e) if is_transient(&e) => {}
+                Err(e) => {
                     status.error = Some(format!("Cannot send the microphone: {e}"));
+                    *send_failed = true;
                 }
             }
         });
         if let Err(e) = result {
             self.status.error = Some(format!("Microphone: {e:#}"));
+            self.send_failed = false;
         }
+        true
     }
 }

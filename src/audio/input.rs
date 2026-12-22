@@ -17,6 +17,9 @@ use std::thread::Thread;
 /// Two seconds at 48 kHz: far more than the reading thread ever falls behind.
 const RING_SAMPLES: usize = 96_000;
 const RING_MARKS: usize = 1024;
+/// A block captured this much earlier or later than the samples before it imply follows a gap:
+/// lost audio, or a sound system that restarted. Far above the jitter of callback times.
+const DISCONTINUITY_US: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputInfo {
@@ -129,12 +132,17 @@ pub struct MicReader {
 }
 
 impl MicReader {
-    /// Appends everything available to `out` and returns when its first sample was captured.
+    /// Appends what is available to `out` and returns when its first sample was captured.
+    /// Stops before a block that was not captured right after the one before it, so that every
+    /// read is one stretch of sound: call again for the rest.
     pub fn read(&mut self, out: &mut Vec<f32>, sample_rate: u32) -> Option<u64> {
         let available = self.samples.slots();
         if available == 0 {
             return None;
         }
+        let rate = sample_rate.max(1) as u64;
+        let time_at =
+            |m: Mark, position: u64| m.capture_us + (position - m.start) * 1_000_000 / rate;
         while let Ok(mark) = self.marks.peek() {
             if mark.start > self.position {
                 break;
@@ -142,16 +150,26 @@ impl MicReader {
             self.mark = Some(*mark);
             let _ = self.marks.pop();
         }
-        let capture_us = self.mark.map(|m| {
-            let since = self.position - m.start;
-            m.capture_us + since * 1_000_000 / sample_rate.max(1) as u64
-        });
-        let chunk = self.samples.read_chunk(available).ok()?;
+        let capture_us = self.mark.map(|m| time_at(m, self.position));
+        let mut end = self.position + available as u64;
+        while let Ok(&next) = self.marks.peek() {
+            if next.start >= end {
+                break;
+            }
+            let expected = self.mark.map(|m| time_at(m, next.start));
+            if expected.is_some_and(|e| e.abs_diff(next.capture_us) > DISCONTINUITY_US) {
+                end = next.start;
+                break;
+            }
+            self.mark = Some(next);
+            let _ = self.marks.pop();
+        }
+        let chunk = self.samples.read_chunk((end - self.position) as usize).ok()?;
         let (a, b) = chunk.as_slices();
         out.extend_from_slice(a);
         out.extend_from_slice(b);
         chunk.commit_all();
-        self.position += available as u64;
+        self.position = end;
         capture_us
     }
 }

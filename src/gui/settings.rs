@@ -1,6 +1,7 @@
 use crate::audio::capture;
 use crate::audio::types::FrameDuration;
 use crate::config::{AppMode, Config};
+use crate::gui::app::DeviceList;
 use crate::network::protocol::Codec;
 use crate::platform::startup;
 use eframe::egui::{self, Slider};
@@ -13,7 +14,12 @@ pub enum Outcome {
 
 /// Edits `c`. Shows the settings that matter in the current mode. `outputs` are the output
 /// devices.
-pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode, outputs: &[String]) -> Outcome {
+pub fn show(
+    ctx: &egui::Context,
+    c: &mut Config,
+    mode: AppMode,
+    outputs: &mut DeviceList,
+) -> Outcome {
     let mut outcome = Outcome::Open;
     egui::Window::new("⚙ Settings")
         .collapsible(false)
@@ -40,7 +46,7 @@ pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode, outputs: &[Strin
     outcome
 }
 
-fn sending(ui: &mut egui::Ui, c: &mut Config, outputs: &[String]) {
+fn sending(ui: &mut egui::Ui, c: &mut Config, outputs: &mut DeviceList) {
     ui.label("Server Name:");
     ui.text_edit_singleline(&mut c.server_name);
     ui.small("Used from the next start on.");
@@ -73,20 +79,9 @@ fn sending(ui: &mut egui::Ui, c: &mut Config, outputs: &[String]) {
 
     ui.checkbox(&mut c.play_microphone, "Play microphones that receivers send");
     ui.add_enabled_ui(c.play_microphone, |ui| {
-        const CABLE: &str = "VB-CABLE (found automatically)";
-        let text = c.microphone_output.as_deref().unwrap_or(CABLE).to_owned();
-        let combo = egui::ComboBox::from_id_salt("microphone_output")
-            .width(300.0)
-            .truncate()
-            .selected_text(&text)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut c.microphone_output, None, CABLE);
-                for name in outputs {
-                    ui.selectable_value(&mut c.microphone_output, Some(name.clone()), name);
-                }
-            });
-        let kind = egui::WidgetType::ComboBox;
-        combo.response.widget_info(|| egui::WidgetInfo::labeled(kind, true, &text));
+        // Looks for devices again when opened, like the lists in the main window.
+        let cable = "VB-CABLE (found automatically)";
+        outputs.combo(ui, "microphone_output", cable, &mut c.microphone_output);
     });
     ui.small(
         "Games and chat programs then record it from \"CABLE Output\". \

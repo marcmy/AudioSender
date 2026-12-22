@@ -375,7 +375,7 @@ impl App {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(edited) = &mut self.settings else { return };
-        match settings::show(ctx, edited, self.mode, &self.output_devices.names) {
+        match settings::show(ctx, edited, self.mode, &mut self.output_devices) {
             Outcome::Open => {}
             Outcome::Cancel => self.settings = None,
             Outcome::Save => {
@@ -459,7 +459,7 @@ fn help(ui: &mut egui::Ui) {
 
 const SYSTEM_DEFAULT: &str = "System default";
 
-struct DeviceList {
+pub(crate) struct DeviceList {
     names: Vec<String>,
     list: fn() -> anyhow::Result<Vec<String>>,
     was_open: bool,
@@ -471,7 +471,7 @@ impl DeviceList {
     }
 
     /// Lets the user pick a device, or `default`. Returns whether the choice changed.
-    fn combo(
+    pub(crate) fn combo(
         &mut self,
         ui: &mut egui::Ui,
         id: &str,

@@ -6,10 +6,12 @@ use audio_sender::audio::capture::{Capture, CaptureBackend, CaptureSource};
 use audio_sender::audio::codec::OpusEncoder;
 use audio_sender::audio::input::{InputBackend, InputInfo, MicWriter, OpenInput};
 use audio_sender::audio::output::{OpenOutput, OutputBackend, OutputInfo};
+use audio_sender::audio::player::{DeviceChoice, Fallback, Player};
 use audio_sender::audio::playout::{playout, PlayoutShared, RingWriter};
 use audio_sender::audio::types::FrameDuration;
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::*;
+use audio_sender::network::session::MAX_SESSIONS;
 use audio_sender::receiver::{MicrophoneState, Receiver, ReceiverSettings, ReceiverStatus, Source};
 use audio_sender::sender::{Sender, SenderOptions, SenderSettings};
 use audio_sender::time::now_us;
@@ -920,6 +922,64 @@ fn sender_can_turn_microphones_off() {
     assert!(sender.status().microphone.is_none());
 }
 
+/// One microphone packet of 5 ms.
+fn microphone_packet(encoder: &mut OpusEncoder, sequence: u32, buf: &mut [u8]) -> usize {
+    let header = AudioHeader {
+        codec: Codec::Opus,
+        frame_samples: 240,
+        stream_id: 5,
+        sequence,
+        capture_us: 0,
+    };
+    header.encode_microphone(buf);
+    AUDIO_HEADER_LEN + encoder.encode(&[0.5f32; 480], &mut buf[AUDIO_HEADER_LEN..]).unwrap()
+}
+
+#[test]
+fn output_opens_as_soon_as_the_microphone_arrives() {
+    // Nothing comes from a microphone in advance, so the first words go missing while the
+    // device is opened. The output thread must not finish a nap first.
+    let speaker = Arc::new(Speaker::default());
+    let playout = Arc::new(PlayoutShared::new(10.0, 100.0));
+    let (_player, mut feed) =
+        Player::start(speaker.clone(), DeviceChoice::default(), Fallback::SystemDefault, playout)
+            .unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let mut encoder = OpusEncoder::new(64_000).unwrap();
+    let mut packet = [0u8; 1400];
+    let n = microphone_packet(&mut encoder, 0, &mut packet);
+    let (header, payload) = decode_microphone(&packet[..n]).unwrap();
+    let start = Instant::now();
+    feed.on_audio(&header, payload, now_us(), None);
+    wait_for("opened", || speaker.opened.load(SeqCst) == 1);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_millis(40), "opened after {waited:?}");
+}
+
+#[test]
+fn full_sender_does_not_ask_for_a_microphone() {
+    // At its limit the sender answers, but it neither streams to nor listens to the newcomer.
+    let (sender, _cable) = start_sender_with_cable(sender_settings(), true);
+    let welcome = |session: u64| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 2048];
+        let hello = ClientMessage::Hello { session, codec: None, client_us: 1 };
+        let n = hello.encode(&mut buf);
+        socket.send_to(&buf[..n], sender.local_addr()).unwrap();
+        loop {
+            let (n, _) = socket.recv_from(&mut buf).expect("an answer");
+            if let Some(ServerMessage::Welcome(w)) = ServerMessage::decode(&buf[..n]) {
+                return (socket, w.accepts_microphone);
+            }
+        }
+    };
+    let admitted: Vec<_> = (1..=MAX_SESSIONS as u64).map(welcome).collect();
+    assert!(admitted.iter().all(|(_, accepts)| *accepts));
+    let (_socket, accepts) = welcome(1000);
+    assert!(!accepts, "it would ignore that microphone");
+}
+
 #[test]
 fn microphone_from_a_stranger_is_ignored() {
     let (sender, cable) = start_sender_with_cable(sender_settings(), true);
@@ -927,16 +987,8 @@ fn microphone_from_a_stranger_is_ignored() {
     let mut encoder = OpusEncoder::new(64_000).unwrap();
     let mut packet = [0u8; 1400];
     for sequence in 0..200 {
-        let header = AudioHeader {
-            codec: Codec::Opus,
-            frame_samples: 240,
-            stream_id: 5,
-            sequence,
-            capture_us: 0,
-        };
-        header.encode_microphone(&mut packet);
-        let n = encoder.encode(&[0.5f32; 480], &mut packet[AUDIO_HEADER_LEN..]).unwrap();
-        stranger.send_to(&packet[..AUDIO_HEADER_LEN + n], sender.local_addr()).unwrap();
+        let n = microphone_packet(&mut encoder, sequence, &mut packet);
+        stranger.send_to(&packet[..n], sender.local_addr()).unwrap();
         thread::sleep(Duration::from_millis(2));
     }
     thread::sleep(Duration::from_millis(300));

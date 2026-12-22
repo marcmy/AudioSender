@@ -157,3 +157,26 @@ fn sender_without_a_microphone_does_not_mention_one() {
     let d = describe_sender(&SenderStatus { receivers: 1, ..Default::default() });
     assert!(d.details.is_empty());
 }
+
+// The command line prints only what changes, and only `microphone` without --stats.
+
+#[test]
+fn microphone_refusal_is_reported_without_statistics() {
+    let mut s = playing();
+    s.microphone.state = MicrophoneState::Refused;
+    let notice = describe_receiver(&s).microphone.unwrap();
+    assert!(notice.contains("cannot play"), "{notice}");
+    s.microphone.state = MicrophoneState::Off;
+    assert_eq!(describe_receiver(&s).microphone, None);
+}
+
+#[test]
+fn sender_microphone_notice_holds_still_while_the_latency_moves() {
+    let a = describe_sender(&streaming_with_microphone(None)).microphone.unwrap();
+    let mut moved = streaming_with_microphone(None);
+    moved.microphone.as_mut().unwrap().latency_ms = Some(31.0);
+    assert_eq!(describe_sender(&moved).microphone.unwrap(), a);
+    assert!(a.contains("10.0.0.5") && a.contains("CABLE Input"), "{a}");
+    let failed = streaming_with_microphone(Some("VB-CABLE is not installed"));
+    assert!(describe_sender(&failed).microphone.unwrap().contains("VB-CABLE is not installed"));
+}
