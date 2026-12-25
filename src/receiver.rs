@@ -387,7 +387,10 @@ impl Network {
             ServerMessage::Audio { header, .. } => LinkInput::Audio { stream_id: header.stream_id },
             ServerMessage::LegacyAudio { .. } => LinkInput::LegacyAudio,
         };
-        if self.link.on_input(input, now) {
+        // A legacy sender has no stream ID to compare. A modern packet at that address
+        // might belong to its replacement, not the same server.
+        let left_legacy = self.status.legacy && !matches!(input, LinkInput::LegacyAudio);
+        if self.link.on_input(input, now) || left_legacy {
             log::info!("The sender was restarted");
             self.peer.invalidate();
             self.accepts_microphone = false;

@@ -150,9 +150,9 @@ fn microphone_line(m: &MicrophoneStatus) -> Option<String> {
         (MicrophoneState::Refused, _) => Some(
             "Microphone: the sender cannot play it (older version, or turned off there)".into(),
         ),
-        (MicrophoneState::NeedsConsent, _) => Some(
-            "Microphone: reconnect detected; toggle off/on (CLI: restart with --mic)".into(),
-        ),
+        (MicrophoneState::NeedsConsent, _) => {
+            Some("Microphone: reconnect detected; toggle off/on (CLI: restart with --mic)".into())
+        }
         _ => None,
     }
 }

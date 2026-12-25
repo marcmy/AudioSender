@@ -778,7 +778,9 @@ impl FakeSender {
             let mut buf = [0u8; 2048];
             while !stopped.load(SeqCst) {
                 let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-                if down.load(SeqCst) { continue; }
+                if down.load(SeqCst) {
+                    continue;
+                }
                 let clock = now_us() + FAKE_SENDER_AHEAD_US;
                 if let Some((header, payload)) = decode_microphone(&buf[..n]) {
                     let payload = payload.to_vec();
@@ -923,6 +925,10 @@ fn microphone_stays_off_after_network_loss_even_if_the_same_sender_returns() {
     wait_for("microphone closed", || mic.open_now.load(SeqCst) == 0);
     let heard = sender.heard();
 
+    // Explicitly toggling during an outage must not pre-authorize a later connection.
+    receiver.update(receiver_settings());
+    receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::NeedsConsent);
     sender.disconnected.store(false, SeqCst);
     wait_for("ordinary audio connection restored", || connected(&receiver.status()));
     thread::sleep(Duration::from_millis(1300));
@@ -933,6 +939,51 @@ fn microphone_stays_off_after_network_loss_even_if_the_same_sender_returns() {
     receiver.update(receiver_settings());
     receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
     wait_for("microphone after explicit consent", || sender.heard() > heard + 20);
+}
+
+#[test]
+fn modern_sender_replacing_legacy_sender_must_not_inherit_consent() {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mic = Arc::new(FakeMic::default());
+    let receiver = start_receiver_with_microphone(sender.local_addr().unwrap(), &mic, true);
+    let mut buf = [0u8; 2048];
+    let (client, session, echo_us) = loop {
+        let (n, from) = sender.recv_from(&mut buf).unwrap();
+        if let Some(ClientMessage::Hello { session, client_us, .. }) =
+            ClientMessage::decode(&buf[..n])
+        {
+            break (from, session, client_us);
+        }
+    };
+    let mut encoder = OpusEncoder::new(64_000).unwrap();
+    let mut packet = [0u8; 1400];
+    let n = encoder.encode(&[0.0; 480], &mut packet).unwrap();
+    let n = encode_legacy_audio(&mut buf, 0, 0, &packet[..n]);
+    sender.send_to(&buf[..n], client).unwrap();
+    wait_for("legacy connection", || {
+        let s = receiver.status();
+        connected(&s) && s.legacy
+    });
+    assert_eq!(mic.opened.load(SeqCst), 0);
+
+    let welcome = Welcome {
+        stream_id: 1,
+        session,
+        echo_us,
+        server_us: now_us() + FAKE_SENDER_AHEAD_US,
+        codec: Codec::Opus,
+        frame_samples: 240,
+        accepts_microphone: true,
+    };
+    let n = welcome.encode(&mut buf);
+    sender.send_to(&buf[..n], client).unwrap();
+    wait_for("modern connection", || {
+        let s = receiver.status();
+        connected(&s) && !s.legacy
+    });
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::NeedsConsent);
+    assert_eq!(mic.opened.load(SeqCst), 0);
 }
 
 #[test]
