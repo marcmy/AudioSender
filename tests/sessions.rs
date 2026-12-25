@@ -124,6 +124,17 @@ fn receiver_count_is_bounded() {
 }
 
 #[test]
+fn only_known_receivers_are_recognised() {
+    let mut s = Sessions::new();
+    s.on_message(&hello(1), addr("10.0.0.5:5000"), 0);
+    s.on_message(&ClientMessage::LegacyHello, addr("10.0.0.6:5000"), 0);
+    assert!(s.has_receiver(addr("10.0.0.5:5000")));
+    assert!(s.has_receiver(addr("10.0.0.6:5000")));
+    assert!(!s.has_receiver(addr("10.0.0.5:5001")), "same computer, other program");
+    assert!(!s.has_receiver(addr("10.0.0.7:5000")));
+}
+
+#[test]
 fn receiver_moving_onto_an_address_takes_it_over() {
     // Session 2 left without a word; session 1 now has its address.
     let mut s = Sessions::new();

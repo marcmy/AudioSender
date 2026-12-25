@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0-blue?style=for-the-badge" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.3.0-blue?style=for-the-badge" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green?style=for-the-badge" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey?style=for-the-badge" alt="Platform">
 </p>
@@ -17,8 +17,8 @@
 ---
 
 AudioSender plays the sound of one computer on another over your local network. It is made for
-gaming: play on the PC and listen through headphones connected to your Mac. It is written in
-**Rust** and costs the gaming PC very little.
+gaming: play on the PC and listen through headphones connected to your Mac, and talk back
+through the Mac's microphone. It is written in **Rust** and costs the gaming PC very little.
 
 ## 📋 Table of Contents
 
@@ -26,6 +26,7 @@ gaming: play on the PC and listen through headphones connected to your Mac. It i
 - [🛠️ Requirements](#️-requirements)
 - [📦 Installation](#-installation)
 - [💻 Usage](#-usage)
+- [🎤 Microphone](#-microphone)
 - [⚙️ Configuration](#️-configuration)
 - [⏱️ Latency](#️-latency)
 - [🔍 How It Works](#-how-it-works)
@@ -42,6 +43,7 @@ gaming: play on the PC and listen through headphones connected to your Mac. It i
 *   **🎧 Any output device:** Pick speakers or Bluetooth headphones at whatever sample rate and channel count they use.
 *   **🔁 Reconnects by itself:** After sleep, a network outage, a restart of either side, or a change of device.
 *   **🎚️ Opus or uncompressed:** Opus in its low-delay mode, or 16-bit PCM for a good LAN.
+*   **🎤 Microphone back to the PC:** The receiver's microphone arrives on the PC as a microphone that games and voice chat can use, with [VB-CABLE](#-microphone).
 *   **📡 Auto-discovery:** Receivers find the sender on the local network.
 *   **🖥️ GUI and command line**, with a tray icon on Windows.
 
@@ -51,8 +53,8 @@ gaming: play on the PC and listen through headphones connected to your Mac. It i
 | **macOS 11 and later** | not yet | ✅ |
 | **Linux** | not yet | compiles and is tested, but not packaged |
 
-Versions 0.1.0 and 0.2.0 work with each other in both directions. Low latency, measurement and
-fast reconnection need 0.2.0 on both sides.
+All versions work with each other in both directions. Low latency, measurement and fast
+reconnection need 0.2.0 or later on both sides, the microphone 0.3.0 on both sides.
 
 ---
 
@@ -61,6 +63,8 @@ fast reconnection need 0.2.0 on both sides.
 *   **Network:** Both computers on the same local network. Cable is best, 5 GHz Wi-Fi is fine.
 *   **Firewall on the sender:** Allow incoming UDP on port **59200**.
 *   **Firewall on the receiver:** Allow incoming UDP on port **59100** for auto-discovery.
+*   **For the microphone:** [VB-CABLE](https://vb-audio.com/Cable/) on the PC. The microphone
+    uses the same connection, so it needs no further firewall rule.
 
 ---
 
@@ -75,6 +79,7 @@ AudioSender to Applications. Then:
     Privacy & Security**, scroll down and choose **Open Anyway**.
 2.  On macOS 15 and later, allow AudioSender to find devices on your local network when asked.
     Without this it receives nothing.
+3.  The first time you turn on **Send microphone**, allow AudioSender to use the microphone.
 
 ---
 
@@ -99,12 +104,67 @@ audio_sender server --device "Speakers (Realtek)" --codec pcm
 audio_sender client
 audio_sender client --connect 192.168.1.50 --output "AirPods Pro" --buffer 3
 
+# Send the Mac's microphone to the PC as well
+audio_sender client --mic
+audio_sender client --mic --mic-device "USB Microphone"
+
+# Play receivers' microphones somewhere other than VB-CABLE, or not at all
+audio_sender server --mic-output "Speakers (Realtek)"
+audio_sender server --no-mic
+
 # Print latency and other statistics every 5 seconds
 audio_sender client --stats 5
 
 audio_sender list-devices
 audio_sender client --help
 ```
+
+---
+
+## 🎤 Microphone
+
+The client can send its microphone to the server, so that you can talk in games and voice chat
+on the PC while you listen on the Mac. Windows has no way for a program to create a microphone,
+so the PC needs **VB-CABLE**, a free virtual audio cable:
+
+1.  On the PC, install VB-CABLE from [vb-audio.com/Cable](https://vb-audio.com/Cable/) and
+    restart. It adds a playback device, **CABLE Input**, and a recording device, **CABLE Output**.
+    Whatever is played into the one can be recorded from the other.
+2.  Check in the Windows sound settings that your speakers or headphones are still the default
+    playback device. The installer sometimes makes CABLE Input the default, and then the game
+    plays into the cable instead of being sent.
+3.  On the Mac, tick **🎤 Send microphone**. The meter next to **Mic:** shows what it hears.
+4.  The server plays the microphone into CABLE Input by itself. In the game, Discord or any other
+    program on the PC, choose **CABLE Output (VB-Audio Virtual Cable)** as the microphone.
+
+Good to know:
+
+*   **Off until you turn it on.** The microphone is only open while it is ticked and a server
+    that can play it is connected; macOS then shows its microphone symbol. The permission
+    is for one connection only. After a disconnect, sender restart or peer change, clear
+    **Send microphone** and tick it again while connected. On the command line, restart
+    with `--mic` to renew permission. The app never saves microphone consent to disk.
+*   **The Mac's own microphone is used by default.** Using a Bluetooth headset's microphone
+    switches the headset to call mode, which plays everything, game sound included, in telephone
+    quality. Choose another microphone in the list under the checkbox if you want to.
+*   **One microphone at a time.** If several clients send one, the server plays the first. A
+    client sends packets all the time while **Send microphone** is ticked, also while you are
+    silent, so another client takes over only when that box is cleared on the first one (or it
+    disconnects): two seconds without microphone packets.
+*   **For a network you trust.** Nothing is encrypted or signed. Any computer that connects
+    to the server as a client can also put sound into CABLE Output. Automatic discovery
+    does not authenticate the first server that answers; a changed peer or detected reconnect
+    cannot inherit permission. Type the server's IP address when you want a particular PC,
+    and turn off **Play microphones that receivers send** on servers that don't need it.
+    This is not protection against spoofing on an untrusted network.
+*   **Latency:** about 30 ms from microphone to CABLE Input, measured with simulated devices on
+    one PC, using 64 kbit/s Opus. Decoding it costs the PC 0.15 % of one core.
+*   **The server shows** whose microphone it plays and where, or why it cannot (for example when
+    VB-CABLE is missing). It never falls back to your speakers by itself.
+*   **Older versions:** A 0.2.0 or 0.1.0 server ignores the microphone, and the client says so.
+
+VB-CABLE is made by VB-Audio Software (V.Burel) and is donationware: free to use, with optional
+donations to its author. AudioSender does not include it.
 
 ---
 
@@ -122,6 +182,10 @@ Use **⚙ Settings** in the GUI. Changes apply at once, also while streaming, un
 | Largest buffer | client | 80 ms | 20 to 300 ms. The adaptive buffer never exceeds this. |
 | Output device | client | System default | A device chosen by name is waited for if it is missing |
 | Output device buffer | client, macOS | Auto (128 samples) | Windows always uses the driver's own period |
+| Send microphone | client | Off | In the main window |
+| Microphone | client | Automatic | The computer's own microphone if it has one, otherwise the system default |
+| Play microphones that receivers send | server | On | Off also tells clients not to send one |
+| Microphone output | server | VB-CABLE | Any output device; nothing is played if VB-CABLE is chosen but missing |
 | Server name | server | Computer name | From the next start on |
 
 The file is `%APPDATA%\AudioSender\AudioSender\config\config.toml` on Windows and
@@ -204,6 +268,10 @@ is therefore only just in reach over a cable, and not on Wi-Fi.
     clocks, so latency does not build up over hours.
 7.  **Play:** Converted to the device's own sample rate and channel count in one step, without
     allocating, locking or logging in the audio callback.
+8.  **Microphone:** The same in reverse. The client's audio callback hands the microphone to a
+    thread of its own, which converts it to 48 kHz and sends 5 ms Opus packets from the
+    client's socket. The server accepts them only from clients it streams to, and plays them
+    with the same adaptive buffer into CABLE Input.
 
 The receiver asks for the stream once a second under a fixed identity. Senders drop receivers that
 stay silent for 5 seconds and never send one receiver two streams.
@@ -222,6 +290,14 @@ To add another system as a sender, implement `CaptureBackend` in `src/audio/capt
     from it. On a Mac, AirDrop and AirPlay Receiver can cause this. Lower the largest buffer if
     you prefer short interruptions.
 *   **"UDP port 59200 is in use":** Another program, or a second copy under another name, is sending.
+*   **The game hears nothing from the microphone:** Is **CABLE Output** chosen as its
+    microphone, and does the server's window mention the microphone? An empty **Mic:** meter on a
+    Mac means AudioSender is not allowed to use it: **System Settings > Privacy & Security >
+    Microphone**. Mac updates of an unsigned app may ask again.
+*   **No game sound after installing VB-CABLE:** Make your speakers or headphones the default
+    playback device again in the Windows sound settings.
+*   **Game sound turns thin and muffled on the Mac:** A Bluetooth headset's microphone is in use.
+    Choose the Mac's own microphone.
 
 ---
 
@@ -244,7 +320,7 @@ bash packaging/macos/package.sh target/release/audio_sender arm64
 GitHub Actions builds and tests Windows x64 and macOS x64, and builds the macOS arm64 disk image
 on the same Intel runner, so the downloads never wait for an Apple silicon runner. A separate job
 tests on Apple silicon and starts that disk image when GitHub has a runner free. Pushing a tag
-such as `v0.2.0` creates a draft release with all downloads, without waiting for that job.
+such as `v0.3.0` creates a draft release with all downloads, without waiting for that job.
 
 ---
 

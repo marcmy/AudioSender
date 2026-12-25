@@ -1,6 +1,6 @@
 //! Streaming sample-rate converter with a continuously adjustable ratio.
 //!
-//! One windowed-sinc filter does two jobs: converting 48 kHz to the output device's rate, and
+//! One windowed-sinc filter does two jobs: converting between 48 kHz and a device's rate, and
 //! the tiny speed changes (parts per million) that keep two free-running clocks in step.
 //! It adds a third of a millisecond of delay.
 
@@ -37,8 +37,14 @@ fn bessel_i0(x: f64) -> f64 {
 }
 
 impl Resampler {
+    /// Converts the stream's 48 kHz to what an output device runs at.
     pub fn new(device_rate: u32) -> Self {
-        let ratio = SAMPLE_RATE as f64 / device_rate as f64;
+        Self::between(SAMPLE_RATE, device_rate)
+    }
+
+    /// Converts between any two rates, such as a microphone's to the stream's.
+    pub fn between(from: u32, to: u32) -> Self {
+        let ratio = from as f64 / to as f64;
         // Going down in rate needs a lower cutoff and a proportionally longer filter.
         let scale = ratio.max(1.0);
         let taps = (BASE_TAPS as f64 * scale).ceil() as usize;

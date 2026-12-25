@@ -103,3 +103,37 @@ fn settings_apply_to_a_running_stream() {
     let sequences: Vec<_> = push(&mut p, 480, 10_000, OPUS).iter().map(|s| s.sequence).collect();
     assert_eq!(sequences, [1, 2], "sequence continues");
 }
+
+#[test]
+fn microphone_packets_are_marked_as_such() {
+    let mut p = Packetizer::microphone(7, settings(FrameDuration::Ms5)).unwrap();
+    let mut sent = vec![];
+    p.push(&[0.25f32; 480 * 2], 1_000_000, OPUS, |kind, bytes| {
+        assert_eq!(kind, PacketKind::Current(Codec::Opus));
+        assert_eq!(ServerMessage::decode(bytes), None, "a receiver must not play it");
+        let (header, payload) = decode_microphone(bytes).expect("microphone audio");
+        assert!(!payload.is_empty());
+        sent.push((header.stream_id, header.sequence));
+    })
+    .unwrap();
+    assert_eq!(sent, [(7, 0), (7, 1)]);
+}
+
+#[test]
+fn closing_the_microphone_drops_its_unfinished_packet() {
+    let mut p = Packetizer::microphone(7, settings(FrameDuration::Ms5)).unwrap();
+    let mut sent = vec![];
+    let mut keep = |_: PacketKind, bytes: &[u8]| {
+        let (header, _) = decode_microphone(bytes).unwrap();
+        sent.push((header.sequence, header.capture_us));
+    };
+    // 100 of a packet's 240 frames, then the microphone closes.
+    p.push(&[0.25f32; 100 * 2], 1_000_000, OPUS, &mut keep).unwrap();
+    p.discard_partial();
+    // Opened again a second later: its first packet holds only new sound.
+    p.push(&[0.25f32; 240 * 2], 2_000_000, OPUS, &mut keep).unwrap();
+    assert_eq!(sent.len(), 1);
+    let (sequence, capture_us) = sent[0];
+    assert_eq!(sequence, 0, "the sequence goes on, so the sender keeps the stream");
+    assert!(capture_us > 1_900_000, "timed by the new sound: {capture_us}");
+}
