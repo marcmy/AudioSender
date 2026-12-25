@@ -69,6 +69,15 @@ fn microphone_the_sender_cannot_play_is_explained() {
 }
 
 #[test]
+fn microphone_revocation_is_explained_while_reconnecting() {
+    let mut s = playing();
+    s.state = LinkState::Reconnecting;
+    s.microphone.state = MicrophoneState::NeedsConsent;
+    let line = microphone_line(&s).unwrap();
+    assert!(line.contains("toggle off/on"), "{line}");
+}
+
+#[test]
 fn microphone_problem_is_shown() {
     let mut s = playing();
     s.microphone.state = MicrophoneState::Sending;

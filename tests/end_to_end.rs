@@ -9,6 +9,7 @@ use audio_sender::audio::output::{OpenOutput, OutputBackend, OutputInfo};
 use audio_sender::audio::player::{DeviceChoice, Fallback, Player};
 use audio_sender::audio::playout::{playout, PlayoutShared, RingWriter};
 use audio_sender::audio::types::FrameDuration;
+use audio_sender::microphone::{Microphone, Peer};
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::*;
 use audio_sender::network::session::MAX_SESSIONS;
@@ -757,6 +758,8 @@ struct FakeSender {
     addr: SocketAddr,
     heard: Arc<Mutex<Vec<Heard>>>,
     stop: Arc<AtomicBool>,
+    stream_id: Arc<AtomicU32>,
+    disconnected: Arc<AtomicBool>,
 }
 
 const FAKE_SENDER_AHEAD_US: u64 = 100_000_000;
@@ -768,10 +771,14 @@ impl FakeSender {
         let addr = socket.local_addr().unwrap();
         let (heard, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
         let (keep, stopped) = (heard.clone(), stop.clone());
+        let (stream_id, disconnected) =
+            (Arc::new(AtomicU32::new(1)), Arc::new(AtomicBool::new(false)));
+        let (stream, down) = (stream_id.clone(), disconnected.clone());
         thread::spawn(move || {
             let mut buf = [0u8; 2048];
             while !stopped.load(SeqCst) {
                 let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+                if down.load(SeqCst) { continue; }
                 let clock = now_us() + FAKE_SENDER_AHEAD_US;
                 if let Some((header, payload)) = decode_microphone(&buf[..n]) {
                     let payload = payload.to_vec();
@@ -780,7 +787,7 @@ impl FakeSender {
                     ClientMessage::decode(&buf[..n])
                 {
                     let welcome = Welcome {
-                        stream_id: 1,
+                        stream_id: stream.load(SeqCst),
                         session,
                         echo_us: client_us,
                         server_us: clock,
@@ -793,7 +800,7 @@ impl FakeSender {
                 }
             }
         });
-        Self { addr, heard, stop }
+        Self { addr, heard, stop, stream_id, disconnected }
     }
 
     fn heard(&self) -> usize {
@@ -875,6 +882,85 @@ fn microphone_is_only_open_while_turned_on() {
     let chosen = ReceiverSettings { microphone_device: Some("USB".into()), ..on };
     receiver.update(chosen);
     wait_for("reopened", || mic.opened.load(SeqCst) == 2);
+    assert_eq!(*mic.names.lock().unwrap(), [None, Some("USB".into())]);
+}
+
+#[test]
+fn microphone_does_not_restart_without_consent_when_sender_stream_changes() {
+    let (sender, mic) = (FakeSender::start(true), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, true);
+    wait_for("microphone audio", || sender.heard() > 20);
+
+    // A different server instance can reuse exactly the same address and port.
+    sender.stream_id.store(2, SeqCst);
+    wait_for("microphone closed", || mic.open_now.load(SeqCst) == 0);
+    wait_for("consent revoked", || {
+        receiver.status().microphone.state == MicrophoneState::NeedsConsent
+    });
+    let opened = mic.opened.load(SeqCst);
+    thread::sleep(Duration::from_millis(100));
+    let heard = sender.heard();
+
+    // Volume/device changes pass the old enabled setting through Receiver::update.
+    receiver.update(ReceiverSettings { microphone: true, volume: 0.5, ..receiver_settings() });
+    thread::sleep(Duration::from_millis(1300));
+    assert_eq!(mic.opened.load(SeqCst), opened, "must not resume capture");
+    assert_eq!(sender.heard(), heard, "must not send to the new session");
+
+    receiver.update(receiver_settings());
+    receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
+    wait_for("microphone after explicit consent", || sender.heard() > heard + 20);
+    assert_eq!(mic.opened.load(SeqCst), opened + 1);
+}
+
+#[test]
+fn microphone_stays_off_after_network_loss_even_if_the_same_sender_returns() {
+    let (sender, mic) = (FakeSender::start(true), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, true);
+    wait_for("microphone audio", || sender.heard() > 20);
+    sender.disconnected.store(true, SeqCst);
+    wait_for("connection lost", || receiver.status().state == LinkState::Reconnecting);
+    wait_for("microphone closed", || mic.open_now.load(SeqCst) == 0);
+    let heard = sender.heard();
+
+    sender.disconnected.store(false, SeqCst);
+    wait_for("ordinary audio connection restored", || connected(&receiver.status()));
+    thread::sleep(Duration::from_millis(1300));
+    assert_eq!(mic.open_now.load(SeqCst), 0);
+    assert_eq!(sender.heard(), heard, "reconnecting must not send microphone audio");
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::NeedsConsent);
+
+    receiver.update(receiver_settings());
+    receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
+    wait_for("microphone after explicit consent", || sender.heard() > heard + 20);
+}
+
+#[test]
+fn switching_peer_cannot_send_audio_until_explicit_enable() {
+    let (first, second) = (FakeSender::start(true), FakeSender::start(true));
+    let mic = Arc::new(FakeMic::default());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let microphone = Microphone::start(socket, mic.clone(), true, None).unwrap();
+    let handle = microphone.peer();
+    let peer = |addr| Peer {
+        addr: Some(addr),
+        accepts_microphone: true,
+        clock_offset_us: Some(FAKE_SENDER_AHEAD_US as i64),
+    };
+    handle.set(peer(first.addr));
+    wait_for("first peer receives audio", || first.heard() > 20);
+
+    // No intervening disconnected state is visible to the microphone worker.
+    handle.set(peer(second.addr));
+    wait_for("input closed", || mic.open_now.load(SeqCst) == 0);
+    microphone.update(true, Some("USB".into()));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(second.heard(), 0);
+    assert_eq!(mic.open_now.load(SeqCst), 0);
+
+    microphone.update(false, Some("USB".into()));
+    microphone.update(true, Some("USB".into()));
+    wait_for("second peer receives audio after consent", || second.heard() > 20);
     assert_eq!(*mic.names.lock().unwrap(), [None, Some("USB".into())]);
 }
 

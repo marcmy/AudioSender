@@ -134,8 +134,9 @@ pub fn describe_receiver(s: &ReceiverStatus) -> Summary {
         (Some(_), LinkState::Connected) => receiver_details(s),
         _ => vec![],
     };
-    let microphone =
-        if s.state == LinkState::Connected { microphone_line(&s.microphone) } else { None };
+    let show_microphone =
+        s.state == LinkState::Connected || s.microphone.state == MicrophoneState::NeedsConsent;
+    let microphone = if show_microphone { microphone_line(&s.microphone) } else { None };
     details.extend(microphone.clone());
     Summary { health, status, details, microphone, packets: s.packets, bytes: s.bytes }
 }
@@ -148,6 +149,9 @@ fn microphone_line(m: &MicrophoneStatus) -> Option<String> {
         (MicrophoneState::Sending, Some(input)) => Some(format!("Microphone: {}", input.device)),
         (MicrophoneState::Refused, _) => Some(
             "Microphone: the sender cannot play it (older version, or turned off there)".into(),
+        ),
+        (MicrophoneState::NeedsConsent, _) => Some(
+            "Microphone: reconnect detected; toggle off/on (CLI: restart with --mic)".into(),
         ),
         _ => None,
     }

@@ -41,6 +41,8 @@ pub enum MicrophoneState {
     Waiting,
     /// The sender cannot play a microphone: it runs an older version or has it turned off.
     Refused,
+    /// Previous consent was revoked by a connection change. Toggle off and on again.
+    NeedsConsent,
     Sending,
 }
 
@@ -62,10 +64,48 @@ pub struct Peer {
     pub clock_offset_us: Option<i64>,
 }
 
+/// The user's requested setting is not consent to every future peer. Keep the peer,
+/// permission and generation together so a packet cannot race a connection change.
+struct Control {
+    requested: bool,
+    permitted: bool,
+    has_connected: bool,
+    generation: u64,
+    device: Option<String>,
+    peer: Peer,
+}
+
+impl Control {
+    fn revoke(&mut self) {
+        self.permitted = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn state(&self) -> MicrophoneState {
+        if !self.requested {
+            return MicrophoneState::Off;
+        }
+        if !self.permitted {
+            return MicrophoneState::NeedsConsent;
+        }
+        match (self.peer.addr, self.peer.accepts_microphone, self.peer.clock_offset_us) {
+            (None, ..) => MicrophoneState::Waiting,
+            (Some(_), false, _) => MicrophoneState::Refused,
+            (Some(_), true, None) => MicrophoneState::Waiting,
+            (Some(_), true, Some(_)) => MicrophoneState::Sending,
+        }
+    }
+
+    fn permits(&self, addr: SocketAddr, generation: u64) -> bool {
+        self.generation == generation
+            && self.peer.addr == Some(addr)
+            && self.state() == MicrophoneState::Sending
+    }
+}
+
 struct Shared {
     stop: AtomicBool,
-    settings: Mutex<(bool, Option<String>)>,
-    peer: Mutex<Peer>,
+    control: Mutex<Control>,
     status: Mutex<MicrophoneStatus>,
     peak: AtomicU32,
     thread: Mutex<Option<Thread>>,
@@ -85,14 +125,30 @@ pub struct PeerHandle(Arc<Shared>);
 
 impl PeerHandle {
     pub fn set(&self, peer: Peer) {
-        let mut current = self.0.peer.lock().unwrap();
-        let wake =
-            (current.addr, current.accepts_microphone) != (peer.addr, peer.accepts_microphone);
-        *current = peer;
-        drop(current);
-        if wake {
+        let mut control = self.0.control.lock().unwrap();
+        let previous = control.peer;
+        if previous.addr.is_some()
+            && (previous.addr != peer.addr
+                || (previous.accepts_microphone && !peer.accepts_microphone))
+        {
+            control.revoke();
+        }
+        control.has_connected |= peer.addr.is_some();
+        control.peer = peer;
+        drop(control);
+        if previous != peer {
             self.0.wake();
         }
+    }
+
+    /// Revoke even if a new server instance has the same socket address.
+    pub fn invalidate(&self) {
+        let mut control = self.0.control.lock().unwrap();
+        control.revoke();
+        control.has_connected = true;
+        control.peer = Peer::default();
+        drop(control);
+        self.0.wake();
     }
 }
 
@@ -111,8 +167,14 @@ impl Microphone {
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            settings: Mutex::new((enabled, device)),
-            peer: Mutex::default(),
+            control: Mutex::new(Control {
+                requested: enabled,
+                permitted: enabled, // Explicit startup request: only the first connection.
+                has_connected: false,
+                generation: 0,
+                device,
+                peer: Peer::default(),
+            }),
             status: Mutex::new(MicrophoneStatus {
                 state: if enabled { MicrophoneState::Waiting } else { MicrophoneState::Off },
                 input: None,
@@ -137,16 +199,32 @@ impl Microphone {
     }
 
     pub fn update(&self, enabled: bool, device: Option<String>) {
-        let mut settings = self.shared.settings.lock().unwrap();
-        if *settings != (enabled, device.clone()) {
-            *settings = (enabled, device);
-            drop(settings);
+        let mut control = self.shared.control.lock().unwrap();
+        let changed = control.requested != enabled || control.device != device;
+        if control.requested != enabled {
+            control.revoke();
+            control.requested = enabled;
+            // A repeated enabled setting (e.g. a volume change) cannot renew consent.
+            // After the first connection, the user must enable it while connected.
+            control.permitted = enabled && (control.peer.addr.is_some() || !control.has_connected);
+        }
+        control.device = device;
+        drop(control);
+        if changed {
             self.shared.wake();
         }
     }
 
     pub fn status(&self) -> MicrophoneStatus {
-        self.shared.status.lock().unwrap().clone()
+        let control = self.shared.control.lock().unwrap();
+        let mut status = self.shared.status.lock().unwrap().clone();
+        // The UI learns that consent was revoked immediately, even if closing a device takes time.
+        let state = control.state();
+        if state != MicrophoneState::Sending {
+            status.state = state;
+            status.error = None;
+        }
+        status
     }
 
     /// Loudest recorded sample since the last call.
@@ -171,6 +249,7 @@ struct Active {
     input: OpenInput,
     reader: MicReader,
     device: Option<String>,
+    generation: u64,
     /// `None` if the microphone already runs at 48 kHz.
     resampler: Option<Resampler>,
     /// Recorded samples not yet converted, and when the first of them was captured.
@@ -184,6 +263,7 @@ struct Worker {
     socket: UdpSocket,
     backend: Arc<dyn InputBackend>,
     packetizer: Packetizer,
+    packetizer_generation: u64,
     active: Option<Active>,
     next_attempt: Instant,
     stereo: Vec<f32>,
@@ -205,6 +285,7 @@ impl Worker {
             socket,
             backend,
             packetizer,
+            packetizer_generation: 0,
             active: None,
             next_attempt: Instant::now(),
             stereo: Vec::with_capacity(16_384),
@@ -216,19 +297,15 @@ impl Worker {
     fn run(mut self) {
         let _priority = raise_priority();
         while !self.shared.stop.load(Relaxed) {
-            let (enabled, device) = self.shared.settings.lock().unwrap().clone();
-            let peer = *self.shared.peer.lock().unwrap();
-            self.status.state = match (enabled, peer.addr, peer.accepts_microphone) {
-                (false, ..) => MicrophoneState::Off,
-                (true, None, _) => MicrophoneState::Waiting,
-                (true, Some(_), false) => MicrophoneState::Refused,
-                (true, Some(_), true) if peer.clock_offset_us.is_none() => MicrophoneState::Waiting,
-                (true, Some(_), true) => MicrophoneState::Sending,
+            let (state, peer, generation, device) = {
+                let control = self.shared.control.lock().unwrap();
+                (control.state(), control.peer, control.generation, control.device.clone())
             };
+            self.status.state = state;
             let wanted = self.status.state == MicrophoneState::Sending;
 
             let close = self.active.as_ref().and_then(|a| {
-                if !wanted {
+                if !wanted || a.generation != generation {
                     return Some((None, "Turned off or disconnected"));
                 }
                 if a.device != device {
@@ -257,20 +334,47 @@ impl Worker {
             }
 
             if wanted && self.active.is_none() && Instant::now() >= self.next_attempt {
-                self.open(device);
+                self.open(device, generation);
             }
-            if let (Some(addr), Some(offset)) = (peer.addr, peer.clock_offset_us) {
-                while self.pump(addr, offset) {}
+            if let (true, Some(addr), Some(offset)) = (wanted, peer.addr, peer.clock_offset_us) {
+                while self.pump(addr, offset, generation) {}
             }
             self.shared.status.lock().unwrap().clone_from(&self.status);
             thread::park_timeout(if self.active.is_some() { ACTIVE_POLL } else { IDLE_POLL });
         }
     }
 
-    fn open(&mut self, device: Option<String>) {
+    fn open(&mut self, device: Option<String>, generation: u64) {
+        {
+            let control = self.shared.control.lock().unwrap();
+            if control.generation != generation || control.state() != MicrophoneState::Sending {
+                return;
+            }
+        }
+        // Never carry an unfinished frame or encoder history into a newly authorized session.
+        if self.packetizer_generation != generation {
+            let stream_id = RandomState::new().build_hasher().finish() as u32;
+            match Packetizer::microphone(stream_id, ENCODING) {
+                Ok(packetizer) => {
+                    self.packetizer = packetizer;
+                    self.packetizer_generation = generation;
+                }
+                Err(e) => {
+                    self.status.error = Some(format!("Microphone: {e:#}"));
+                    self.next_attempt = Instant::now() + RETRY;
+                    return;
+                }
+            }
+        }
         let (writer, reader) = microphone_ring(Some(thread::current()));
         match self.backend.open(device.as_deref(), writer) {
             Ok(input) => {
+                // Opening a device can take long enough for consent to have changed.
+                let control = self.shared.control.lock().unwrap();
+                if control.generation != generation || control.state() != MicrophoneState::Sending {
+                    return;
+                }
+                drop(control);
                 log::info!("Microphone opened: {:?}", input.info);
                 let rate = input.info.sample_rate;
                 self.status.input = Some(input.info.clone());
@@ -280,6 +384,7 @@ impl Worker {
                     input,
                     reader,
                     device,
+                    generation,
                     resampler: (rate != SAMPLE_RATE).then(|| Resampler::between(rate, SAMPLE_RATE)),
                     pending: Vec::with_capacity(16_384),
                     pending_us: 0,
@@ -299,8 +404,16 @@ impl Worker {
     }
 
     /// Sends one stretch of what the microphone has recorded. Returns false once there is none.
-    fn pump(&mut self, addr: SocketAddr, clock_offset_us: i64) -> bool {
+    fn pump(&mut self, addr: SocketAddr, clock_offset_us: i64, generation: u64) -> bool {
+        if self.shared.stop.load(Relaxed)
+            || !self.shared.control.lock().unwrap().permits(addr, generation)
+        {
+            return false;
+        }
         let Some(a) = &mut self.active else { return false };
+        if a.generation != generation {
+            return false;
+        }
         let rate = a.input.info.sample_rate;
         let mut new = a.pending.len();
         let Some(captured) = a.reader.read(&mut a.pending, rate) else { return false };
@@ -353,7 +466,14 @@ impl Worker {
         let on_sender_clock = (block_us as i64 + clock_offset_us).max(0) as u64;
         let wanted = Wanted { opus: true, pcm: false, legacy: false };
         let (socket, status, send_failed) = (&self.socket, &mut self.status, &mut self.send_failed);
+        let shared = &self.shared;
         let result = self.packetizer.push(&self.stereo, on_sender_clock, wanted, |_, packet| {
+            // Serialize each actual send with revocation. A worker snapshot is not permission
+            // to send to a peer that has changed while the samples were being encoded.
+            let control = shared.control.lock().unwrap();
+            if shared.stop.load(Relaxed) || !control.permits(addr, generation) {
+                return;
+            }
             status.packets += 1;
             match socket.send_to(packet, addr) {
                 Ok(_) if *send_failed => {

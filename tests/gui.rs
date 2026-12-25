@@ -144,6 +144,21 @@ fn microphone_is_offered_but_off() {
 }
 
 #[test]
+fn stopping_the_client_clears_microphone_consent() {
+    let _turn = TURN.lock();
+    let mut h = window(Config { last_server_ip: "127.0.0.1:9".into(), ..client() });
+    click(&mut h, "🎤 Send microphone");
+    click(&mut h, "▶ START");
+    h.get_by_label("Mic:");
+    click(&mut h, "⏹ STOP");
+    assert!(h.query_by_label("Mic:").is_none());
+    click(&mut h, "▶ START");
+    assert!(!saved().send_microphone);
+    assert!(h.query_by_label("Mic:").is_none());
+    click(&mut h, "⏹ STOP");
+}
+
+#[test]
 fn sender_hides_the_receivers_microphone_controls() {
     let _turn = TURN.lock();
     let h = window(Config { last_mode: AppMode::Server, ..Config::default() });

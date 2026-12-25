@@ -48,7 +48,8 @@ pub struct Config {
     /// Empty for automatic discovery.
     pub last_server_ip: String,
     pub last_volume: f32,
-    /// Send this computer's microphone to the sender.
+    /// Send this computer's microphone to the sender. Consent is never persisted.
+    #[serde(skip)]
     pub send_microphone: bool,
     /// None for the built-in microphone where there is one, otherwise the system default.
     pub microphone_device: Option<String>,

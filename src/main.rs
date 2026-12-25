@@ -72,7 +72,7 @@ enum Command {
         /// Volume in percent
         #[arg(long)]
         volume: Option<f32>,
-        /// Send this computer's microphone to the server
+        /// Send this computer's microphone to the first server connection (not after reconnect)
         #[arg(long)]
         mic: bool,
         /// Name of the microphone; the built-in one if omitted

@@ -177,7 +177,7 @@ fn microphone_is_off_until_turned_on_and_vb_cable_is_the_default_destination() {
 }
 
 #[test]
-fn microphone_settings_reach_the_engine_and_survive_saving() {
+fn microphone_settings_reach_the_engine_but_consent_never_survives_saving() {
     let c = Config {
         send_microphone: true,
         microphone_device: Some("USB Mic".into()),
@@ -185,7 +185,9 @@ fn microphone_settings_reach_the_engine_and_survive_saving() {
         microphone_output: Some("Speakers".into()),
         ..Config::default()
     };
-    assert_eq!(Config::parse(&c.to_toml().unwrap()).unwrap(), c);
+    let restored = Config::parse(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(restored, Config { send_microphone: false, ..c.clone() });
+    assert!(!Config::parse("send_microphone = true").unwrap().send_microphone);
     let r = c.receiver_settings();
     assert!(r.microphone);
     assert_eq!(r.microphone_device.as_deref(), Some("USB Mic"));

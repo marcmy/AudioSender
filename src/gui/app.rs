@@ -137,6 +137,11 @@ impl App {
     }
 
     fn stop(&mut self) {
+        // Starting again is a new session; do not carry microphone consent over.
+        if self.config.send_microphone {
+            self.config.send_microphone = false;
+            self.changed();
+        }
         let engine = lock(&self.engine).take();
         // Closing a Bluetooth device can take a moment.
         std::thread::spawn(move || drop(engine));
@@ -250,6 +255,7 @@ impl App {
                 ui.radio_value(&mut self.mode, AppMode::Client, "🎧 Client");
             });
             if self.mode != before {
+                self.config.send_microphone = false;
                 self.config.last_mode = self.mode;
                 self.changed();
             }
@@ -275,7 +281,10 @@ impl App {
                     let field = egui::TextEdit::singleline(&mut self.config.last_server_ip)
                         .desired_width(200.0)
                         .hint_text("Auto-discover or enter IP");
-                    changed |= ui.add_enabled(idle, field).changed();
+                    if ui.add_enabled(idle, field).changed() {
+                        self.config.send_microphone = false;
+                        changed = true;
+                    }
                 });
                 ui.add_space(8.0);
                 ui.label("Output Device:");
@@ -290,7 +299,8 @@ impl App {
                     .checkbox(&mut self.config.send_microphone, "🎤 Send microphone")
                     .on_hover_text(
                         "For voice chat on the other computer. It arrives there as the \
-                         microphone \"CABLE Output\" (VB-CABLE).",
+                         microphone \"CABLE Output\" (VB-CABLE). You must turn it on again \
+                         after a reconnect.",
                     )
                     .changed();
                 changed |= self.microphones.combo(

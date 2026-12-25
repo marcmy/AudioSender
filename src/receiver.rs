@@ -213,6 +213,7 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
+        self.microphone.peer().invalidate();
         self.shared.stop.store(true, Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -331,6 +332,9 @@ impl Network {
                 let Some(found) = self.browser.as_ref().and_then(Browser::poll) else { return };
                 let searching = self.target.is_none() || self.link.state() != LinkState::Connected;
                 if searching && self.target != Some(found.addr) {
+                    if self.target.is_some() {
+                        self.peer.invalidate();
+                    }
                     log::info!("Found '{}' at {}", found.name, found.addr);
                     self.target = Some(found.addr);
                     self.status.sender_name = Some(found.name);
@@ -347,7 +351,12 @@ impl Network {
         if self.target.is_none() {
             return;
         }
+        let before = self.link.state();
         let due = self.link.poll(now_us());
+        if before == LinkState::Connected && self.link.state() == LinkState::Reconnecting {
+            self.peer.invalidate();
+            self.accepts_microphone = false;
+        }
         if due.hello {
             let codec = self.shared.settings.lock().unwrap().codec;
             let client_us = now_us();
@@ -380,6 +389,8 @@ impl Network {
         };
         if self.link.on_input(input, now) {
             log::info!("The sender was restarted");
+            self.peer.invalidate();
+            self.accepts_microphone = false;
             self.clock = ClockSync::new();
             self.feed.restart();
         }
@@ -388,6 +399,7 @@ impl Network {
                 self.clock.on_reply(w.echo_us, w.server_us, now);
                 self.status.legacy = false;
                 self.accepts_microphone = w.accepts_microphone;
+                self.publish_peer();
                 // Lets the output device open before the first sound.
                 self.feed.expect_audio(now);
             }
@@ -400,7 +412,11 @@ impl Network {
             ServerMessage::LegacyAudio { sequence, payload } => {
                 self.on_codec(Codec::Opus);
                 self.status.legacy = true;
-                self.accepts_microphone = false;
+                if self.accepts_microphone {
+                    self.peer.invalidate();
+                    self.accepts_microphone = false;
+                    self.publish_peer();
+                }
                 self.feed.on_legacy_audio(sequence, payload, now);
             }
         }
@@ -431,8 +447,12 @@ impl Network {
         self.status.rtt_ms = self.clock.rtt_us().map(|us| us as f32 / 1000.0);
         self.status.decoder = self.feed.stats();
         self.shared.network.lock().unwrap().clone_from(&self.status);
+        self.publish_peer();
+    }
+
+    fn publish_peer(&self) {
         self.peer.set(Peer {
-            addr: self.target.filter(|_| state == LinkState::Connected),
+            addr: self.target.filter(|_| self.link.state() == LinkState::Connected),
             accepts_microphone: self.accepts_microphone,
             clock_offset_us: self.clock.offset_us(),
         });
