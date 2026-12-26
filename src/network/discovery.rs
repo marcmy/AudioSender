@@ -1,187 +1,117 @@
+//! Finding senders: each one broadcasts a small JSON message every second.
+
+use super::protocol::{DiscoveryMessage, DISCOVERY_PORT, STREAM_PORT};
+use super::socket::discovery_socket;
 use anyhow::Result;
-use log::{error, info, warn};
-use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
-use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use super::protocol::{DiscoveryMessage, DISCOVERY_PORT};
-use super::socket::create_listener_socket;
+const INTERVAL: Duration = Duration::from_secs(1);
 
-/// Server information for discovery
-#[derive(Clone, Debug)]
-pub struct ServerInfo {
-    pub name: String,
-    pub address: SocketAddr,
-    pub last_seen: Instant,
+/// Broadcasts a sender's presence until dropped.
+pub struct Announcer {
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
-/// Discovery service for auto-connecting clients to servers
-pub struct DiscoveryService {
-    servers: Arc<Mutex<HashMap<String, ServerInfo>>>,
-}
-
-impl DiscoveryService {
-    pub fn new() -> Self {
-        Self {
-            servers: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-    
-    /// Start broadcasting as a server
-    pub fn start_server_broadcast(server_name: String) -> Result<()> {
-        thread::spawn(move || {
-            // Try to bind to any available port for sending broadcasts
-            let socket = match UdpSocket::bind("0.0.0.0:0") {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("Failed to create broadcast socket: {}", e);
-                    return;
-                }
-            };
-            
-            if let Err(e) = socket.set_broadcast(true) {
-                error!("Failed to enable broadcast: {}", e);
+impl Announcer {
+    pub fn start(name: &str, stream_port: u16) -> Result<Self> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_broadcast(true)?;
+        let message = serde_json::to_vec(&DiscoveryMessage {
+            server_name: name.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            port: Some(stream_port),
+        })?;
+        let (stop, stopped) = channel();
+        let thread = thread::Builder::new().name("announce".into()).spawn(move || loop {
+            for addr in broadcast_addresses() {
+                // Fails while a network is down; the next round may succeed.
+                let _ = socket.send_to(&message, (addr, DISCOVERY_PORT));
+            }
+            if stopped.recv_timeout(INTERVAL) != Err(RecvTimeoutError::Timeout) {
                 return;
             }
-            
-            // Also allow address reuse for better compatibility
-            if let Err(e) = socket.set_read_timeout(Some(Duration::from_millis(100))) {
-                warn!("Could not set socket timeout: {}", e);
-            }
-            
-            let message = DiscoveryMessage {
-                server_name: server_name.clone(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-            };
-            
-            info!("Starting discovery broadcast for server: {}", server_name);
-            info!("Broadcasting on port {} (make sure firewall allows UDP)", DISCOVERY_PORT);
-            
-            loop {
-                let json = match serde_json::to_string(&message) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        error!("Failed to serialize discovery message: {}", e);
-                        thread::sleep(Duration::from_secs(2));
-                        continue;
-                    }
-                };
-                
-                // Try global broadcast
-                let broadcast_addr = format!("255.255.255.255:{}", DISCOVERY_PORT);
-                if let Err(e) = socket.send_to(json.as_bytes(), &broadcast_addr) {
-                    warn!("Failed to send broadcast to {}: {}", broadcast_addr, e);
-                } else {
-                    log::debug!("Sent discovery broadcast to {}", broadcast_addr);
-                }
-                
-                thread::sleep(Duration::from_secs(2));
-            }
-        });
-        
-        Ok(())
+        })?;
+        Ok(Self { stop: Some(stop), thread: Some(thread) })
     }
-    
-    /// Start listening for server broadcasts (client mode)
-    pub fn start_client_listen(&self) -> Result<()> {
-        let servers = self.servers.clone();
-        
-        thread::spawn(move || {
-            // Use SO_REUSEADDR socket to allow quick restarts
-            let socket = match create_listener_socket(DISCOVERY_PORT) {
-                Ok(s) => {
-                    info!("Discovery listener bound to port {}", DISCOVERY_PORT);
-                    s
-                }
-                Err(e) => {
-                    error!("Failed to bind discovery socket on port {}: {}", DISCOVERY_PORT, e);
-                    error!("Make sure no other instance is running and port is not blocked by firewall");
-                    return;
-                }
-            };
-            
-            // Set a read timeout so we can periodically check for shutdown
-            if let Err(e) = socket.set_read_timeout(Some(Duration::from_secs(1))) {
-                warn!("Could not set socket read timeout: {}", e);
-            }
-            
-            info!("Listening for server broadcasts on port {}...", DISCOVERY_PORT);
-            
-            let mut buf = [0u8; 1024];
-            loop {
-                match socket.recv_from(&mut buf) {
-                    Ok((len, addr)) => {
-                        let json = match std::str::from_utf8(&buf[..len]) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                warn!("Invalid UTF-8 in discovery message from {}: {}", addr, e);
-                                continue;
-                            }
-                        };
-                        
-                        match serde_json::from_str::<DiscoveryMessage>(json) {
-                            Ok(msg) => {
-                                let server_info = ServerInfo {
-                                    name: msg.server_name.clone(),
-                                    address: addr,
-                                    last_seen: Instant::now(),
-                                };
-                                
-                                let mut servers = servers.lock().unwrap();
-                                let is_new = !servers.contains_key(&msg.server_name);
-                                servers.insert(msg.server_name.clone(), server_info);
-                                
-                                if is_new {
-                                    info!("🎯 Discovered new server '{}' at {}", msg.server_name, addr);
-                                } else {
-                                    log::debug!("Updated server '{}' at {}", msg.server_name, addr);
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Failed to parse discovery message from {}: {}", addr, e);
-                            }
-                        }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut 
-                               || e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Timeout is expected, continue loop
-                        continue;
-                    }
-                    Err(e) => {
-                        error!("Failed to receive discovery message: {}", e);
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-        });
-        
-        // Start cleanup thread to remove stale servers
-        let servers = self.servers.clone();
-        thread::spawn(move || {
-            loop {
-                thread::sleep(Duration::from_secs(5));
-                
-                let mut servers = servers.lock().unwrap();
-                let before_count = servers.len();
-                servers.retain(|_, info| {
-                    info.last_seen.elapsed() < Duration::from_secs(10)
-                });
-                let after_count = servers.len();
-                
-                if after_count < before_count {
-                    info!("Removed {} stale server(s) from discovery list", before_count - after_count);
-                }
-            }
-        });
-        
-        Ok(())
+}
+
+impl Drop for Announcer {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
-    
-    /// Get list of discovered servers
-    pub fn get_servers(&self) -> Vec<ServerInfo> {
-        let servers = self.servers.lock().unwrap();
-        servers.values().cloned().collect()
+}
+
+/// The global broadcast address leaves through one network only, which may be a virtual
+/// adapter, so every network is addressed by itself as well.
+fn broadcast_addresses() -> Vec<Ipv4Addr> {
+    let mut all = vec![Ipv4Addr::BROADCAST];
+    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let if_addrs::IfAddr::V4(v4) = interface.addr {
+            if let (false, Some(addr)) = (v4.ip.is_loopback(), v4.broadcast) {
+                if !all.contains(&addr) {
+                    all.push(addr);
+                }
+            }
+        }
+    }
+    all
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoundSender {
+    pub name: String,
+    pub addr: SocketAddr,
+}
+
+/// Listens for senders.
+pub struct Browser(UdpSocket);
+
+impl Browser {
+    pub fn new() -> Result<Self> {
+        let socket = discovery_socket(DISCOVERY_PORT)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self(socket))
+    }
+
+    /// Returns an announcement if one is waiting.
+    pub fn poll(&self) -> Option<FoundSender> {
+        let mut buf = [0u8; 1024];
+        loop {
+            let (n, from) = self.0.recv_from(&mut buf).ok()?;
+            if let Some(found) = parse(&buf[..n], from.ip()) {
+                return Some(found);
+            }
+        }
+    }
+}
+
+fn parse(data: &[u8], from: IpAddr) -> Option<FoundSender> {
+    let message: DiscoveryMessage = serde_json::from_slice(data).ok()?;
+    let addr = SocketAddr::new(from, message.port.unwrap_or(STREAM_PORT));
+    Some(FoundSender { name: message.server_name, addr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FROM: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+    #[test]
+    fn understands_announcements_from_0_1_0() {
+        let found = parse(br#"{"server_name":"PC","version":"0.1.0"}"#, FROM).unwrap();
+        assert_eq!((&*found.name, found.addr), ("PC", SocketAddr::new(FROM, 59200)));
+    }
+
+    #[test]
+    fn ignores_other_traffic() {
+        assert_eq!(parse(b"M-SEARCH * HTTP/1.1", FROM), None);
     }
 }

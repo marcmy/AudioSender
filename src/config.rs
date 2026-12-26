@@ -1,223 +1,205 @@
-use anyhow::Result;
-use directories::ProjectDirs;
+//! Settings, stored as TOML.
+
+use crate::audio::types::FrameDuration;
+use crate::network::protocol::Codec;
+use crate::receiver::{ReceiverSettings, Source};
+use crate::sender::SenderSettings;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
-use crate::gui::app::AppMode;
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    Server,
+    Client,
+}
 
-/// Application configuration
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Field names of 0.1.0 are kept, so existing files stay valid.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct Config {
-    // Server settings
+    // Sending
     pub server_name: String,
-    pub buffer_size_ms: u32,
+    /// Format for receivers without a preference of their own.
+    pub codec: Codec,
     pub bitrate_kbps: u32,
-    
-    // Startup settings
-    pub start_with_windows: bool,
-    pub start_minimized: bool,
-    
-    // Last used settings (persisted session)
-    pub last_mode: String, // "server" or "client"
-    pub last_device_index: usize,
+    pub frame_ms: FrameDuration,
+    /// Device whose sound is sent; none for the system default.
+    pub capture_device: Option<String>,
+    pub send_volume: f32,
+
+    // Receiving
+    /// Format to ask for; none leaves it to the sender.
+    pub receive_codec: Option<Codec>,
+    /// Spare time kept in the buffer on top of what the network and the device need.
+    pub buffer_size_ms: u32,
+    /// The buffer never grows beyond this.
+    pub buffer_max_ms: u32,
+    /// None for the system default.
+    pub output_device: Option<String>,
+    pub device_buffer_frames: Option<u32>,
+    /// Empty for automatic discovery.
     pub last_server_ip: String,
     pub last_volume: f32,
-    pub last_window_pos: Option<(f32, f32)>,
-    pub last_window_size: Option<(f32, f32)>,
-    
-    // Auto-connect settings
-    pub auto_connect: bool,
+
+    // Application
+    pub last_mode: AppMode,
+    pub start_with_windows: bool,
+    pub start_minimized: bool,
     pub auto_start_server: bool,
     pub auto_start_client: bool,
-    
-    // Console visibility
     pub show_console: bool,
+
+    // For 0.1.0, which cannot read the file without these and then replaces it with defaults.
+    /// 0.1.0's position in its device list, replaced by `capture_device`. Written back as found.
+    /// Missing in files of earlier 0.2.0 builds.
+    #[serde(default)]
+    pub last_device_index: Option<usize>,
+    pub auto_connect: bool,
+    /// [`CONFIG_VERSION`] in files of this version. 0.1.0 drops it when it saves.
+    #[serde(default)]
+    pub config_version: u32,
 }
+
+/// Files without it come from 0.1.0, or from an earlier 0.2.0 build.
+pub const CONFIG_VERSION: u32 = 2;
 
 impl Default for Config {
     fn default() -> Self {
+        let name = hostname::get().ok().and_then(|s| s.into_string().ok());
         Self {
-            server_name: hostname::get()
-                .ok()
-                .and_then(|s| s.into_string().ok())
-                .unwrap_or_else(|| "AudioSender".to_string()),
+            server_name: name.unwrap_or_else(|| "AudioSender".into()),
+            codec: Codec::Opus,
+            bitrate_kbps: 192,
+            frame_ms: FrameDuration::Ms5,
+            capture_device: None,
+            send_volume: 1.0,
+            receive_codec: None,
             buffer_size_ms: 5,
-            bitrate_kbps: 128,
+            buffer_max_ms: 80,
+            output_device: None,
+            device_buffer_frames: None,
+            last_server_ip: String::new(),
+            last_volume: 0.8,
+            last_mode: if crate::audio::capture::SUPPORTED {
+                AppMode::Server
+            } else {
+                AppMode::Client
+            },
             start_with_windows: false,
             start_minimized: false,
-            last_mode: "server".to_string(),
-            last_device_index: 0,
-            last_server_ip: "".to_string(),
-            last_volume: 0.8,
-            last_window_pos: None,
-            last_window_size: None,
-            auto_connect: false,
             auto_start_server: false,
             auto_start_client: false,
-            show_console: false,  // Default: hide console, show only GUI
+            show_console: false,
+            last_device_index: Some(0),
+            auto_connect: false,
+            config_version: CONFIG_VERSION,
         }
     }
 }
 
 impl Config {
-    /// Get the config file path
-    fn config_path() -> Result<PathBuf> {
-        let proj_dirs = ProjectDirs::from("com", "AudioSender", "AudioSender")
-            .ok_or_else(|| anyhow::anyhow!("Failed to get project directories"))?;
-        
-        let config_dir = proj_dirs.config_dir();
-        fs::create_dir_all(config_dir)?;
-        
-        Ok(config_dir.join("config.toml"))
+    pub const BUFFER_MS: RangeInclusive<u32> = 1..=50;
+    pub const BUFFER_MAX_MS: RangeInclusive<u32> = 20..=300;
+    pub const BITRATE_KBPS: RangeInclusive<u32> = 64..=320;
+
+    fn path() -> Result<PathBuf> {
+        let dirs = directories::ProjectDirs::from("com", "AudioSender", "AudioSender")
+            .context("No home directory")?;
+        Ok(dirs.config_dir().join("config.toml"))
     }
-    
-    /// Load configuration from file, or create default if not exists
-    pub fn load() -> Result<Self> {
-        let path = Self::config_path()?;
-        
-        if path.exists() {
-            let contents = fs::read_to_string(&path)?;
-            // Try to parse, if it fails (e.g., missing fields), use defaults for missing fields
-            let config: Config = match toml::from_str(&contents) {
-                Ok(c) => c,
-                Err(_) => {
-                    log::warn!("Config file has missing fields, merging with defaults");
-                    // Try partial load by deserializing to a Value first
-                    let mut default_config = Self::default();
-                    // Try to preserve existing values from the old config
-                    if let Ok(value) = contents.parse::<toml::Value>() {
-                        if let Some(table) = value.as_table() {
-                            // Copy over any values that exist in the old config
-                            if let Some(v) = table.get("server_name").and_then(|v| v.as_str()) {
-                                default_config.server_name = v.to_string();
-                            }
-                            if let Some(v) = table.get("auto_connect").and_then(|v| v.as_bool()) {
-                                default_config.auto_connect = v;
-                            }
-                            if let Some(v) = table.get("start_with_windows").and_then(|v| v.as_bool()) {
-                                default_config.start_with_windows = v;
-                            }
-                            if let Some(v) = table.get("buffer_size_ms").and_then(|v| v.as_integer()) {
-                                default_config.buffer_size_ms = v as u32;
-                            }
-                            if let Some(v) = table.get("bitrate_kbps").and_then(|v| v.as_integer()) {
-                                default_config.bitrate_kbps = v as u32;
-                            }
-                        }
-                    }
-                    default_config.save()?;
-                    default_config
-                }
-            };
-            Ok(config)
-        } else {
-            let config = Self::default();
-            config.save()?;
-            Ok(config)
-        }
-    }
-    
-    /// Save configuration to file
-    pub fn save(&self) -> Result<()> {
-        let path = Self::config_path()?;
-        let contents = toml::to_string_pretty(self)?;
-        fs::write(&path, contents)?;
-        Ok(())
-    }
-    
-    /// Get last mode as AppMode
-    pub fn get_last_mode(&self) -> AppMode {
-        match self.last_mode.as_str() {
-            "client" => AppMode::Client,
-            _ => AppMode::Server,
-        }
-    }
-    
-    /// Set last mode from AppMode
-    pub fn set_last_mode(&mut self, mode: AppMode) {
-        self.last_mode = match mode {
-            AppMode::Server => "server".to_string(),
-            AppMode::Client => "client".to_string(),
+
+    /// Reads the settings file. Without a usable file the defaults apply.
+    pub fn load() -> Self {
+        let Ok(text) = Self::path().and_then(|p| Ok(fs::read_to_string(p)?)) else {
+            return Self::default();
         };
+        Self::parse(&text).unwrap_or_else(|e| {
+            log::warn!("Ignoring the settings file: {e}");
+            Self::default()
+        })
     }
-}
 
-/// Windows startup registry management
-#[cfg(windows)]
-pub mod startup {
-    use super::*;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE, KEY_READ};
-    use winreg::RegKey;
-    use std::env;
-    
-    const REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    const APP_NAME: &str = "AudioSender";
-    
-    /// Check if the app is set to start with Windows
-    pub fn is_startup_enabled() -> Result<bool> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let run_key = hkcu.open_subkey_with_flags(REG_PATH, KEY_READ)?;
-        
-        match run_key.get_value::<String, _>(APP_NAME) {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path()?;
+        fs::create_dir_all(path.parent().context("No settings folder")?)?;
+        Ok(fs::write(path, self.to_toml()?)?)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str::<Self>(text)?.limited())
+    }
+
+    /// Brings values from files and the command line into their valid ranges.
+    pub fn limited(mut self) -> Self {
+        let c = &mut self;
+        let limit = |v: u32, r: RangeInclusive<u32>| v.clamp(*r.start(), *r.end());
+        c.buffer_size_ms = limit(c.buffer_size_ms, Self::BUFFER_MS);
+        c.buffer_max_ms = limit(c.buffer_max_ms, Self::BUFFER_MAX_MS).max(c.buffer_size_ms + 15);
+        c.bitrate_kbps = limit(c.bitrate_kbps, Self::BITRATE_KBPS);
+        c.last_volume = c.last_volume.clamp(0.0, 1.0);
+        c.send_volume = c.send_volume.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Turns the device number stored by 0.1.0 into a name, the first time this version reads
+    /// a file. Returns whether anything changed.
+    pub fn migrate_device_index(&mut self, devices: &[String]) -> bool {
+        if self.config_version >= CONFIG_VERSION {
+            return false;
+        }
+        self.config_version = CONFIG_VERSION;
+        // 0.1.0 always wrote the number and sent that device, the first one included.
+        match self.last_device_index {
+            Some(index) if self.capture_device.is_none() => {
+                self.capture_device = devices.get(index).cloned();
+            }
+            Some(_) => {}
+            None => self.last_device_index = Some(0),
+        }
+        true
+    }
+
+    /// The mode to start in, which is receiving where sending is impossible.
+    pub fn mode(&self) -> AppMode {
+        match crate::audio::capture::SUPPORTED {
+            true => self.last_mode,
+            false => AppMode::Client,
         }
     }
-    
-    /// Enable startup with Windows
-    pub fn enable_startup() -> Result<()> {
-        let exe_path = env::current_exe()?;
-        let exe_path_str = exe_path.to_string_lossy();
-        
-        // Add --minimized flag for startup
-        let value = format!("\"{}\" --minimized", exe_path_str);
-        
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (run_key, _) = hkcu.create_subkey_with_flags(REG_PATH, KEY_WRITE)?;
-        run_key.set_value(APP_NAME, &value)?;
-        
-        log::info!("Startup enabled: {}", value);
-        Ok(())
-    }
-    
-    /// Disable startup with Windows
-    pub fn disable_startup() -> Result<()> {
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (run_key, _) = hkcu.create_subkey_with_flags(REG_PATH, KEY_WRITE)?;
-        run_key.delete_value(APP_NAME)?;
-        
-        log::info!("Startup disabled");
-        Ok(())
-    }
-    
-    /// Toggle startup setting
-    pub fn toggle_startup(enabled: bool) -> Result<()> {
-        if enabled {
-            enable_startup()
-        } else {
-            disable_startup()
+
+    pub fn source(&self) -> Source {
+        match self.last_server_ip.trim() {
+            "" => Source::Discover,
+            address => Source::Address(address.to_owned()),
         }
     }
-}
 
-#[cfg(not(windows))]
-pub mod startup {
-    use super::*;
-    
-    pub fn is_startup_enabled() -> Result<bool> {
-        Ok(false)
+    pub fn sender_settings(&self) -> SenderSettings {
+        SenderSettings {
+            device: self.capture_device.clone(),
+            codec: self.codec,
+            frame: self.frame_ms,
+            bitrate_bps: self.bitrate_kbps as i32 * 1000,
+            gain: self.send_volume,
+        }
     }
-    
-    pub fn enable_startup() -> Result<()> {
-        anyhow::bail!("Windows startup is only supported on Windows")
-    }
-    
-    pub fn disable_startup() -> Result<()> {
-        anyhow::bail!("Windows startup is only supported on Windows")
-    }
-    
-    pub fn toggle_startup(_enabled: bool) -> Result<()> {
-        Ok(())
+
+    pub fn receiver_settings(&self) -> ReceiverSettings {
+        ReceiverSettings {
+            codec: self.receive_codec,
+            output_device: self.output_device.clone(),
+            device_buffer_frames: self.device_buffer_frames,
+            safety_ms: self.buffer_size_ms as f32,
+            max_ms: self.buffer_max_ms as f32,
+            volume: self.last_volume,
+        }
     }
 }
