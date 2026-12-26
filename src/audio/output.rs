@@ -57,7 +57,7 @@ pub fn system() -> Arc<dyn OutputBackend> {
 
 struct Cpal;
 
-fn name_of(device: &cpal::Device) -> String {
+pub(crate) fn name_of(device: &cpal::Device) -> String {
     device.description().map_or_else(|_| "Unknown".into(), |d| d.name().to_owned())
 }
 
@@ -67,7 +67,7 @@ fn named_devices() -> Result<Vec<(String, cpal::Device)>> {
 }
 
 /// Chooses a buffer size the device accepts.
-fn buffer_size(supported: &SupportedBufferSize, wanted: Option<u32>) -> BufferSize {
+pub(crate) fn buffer_size(supported: &SupportedBufferSize, wanted: Option<u32>) -> BufferSize {
     let frames = wanted.unwrap_or(PREFERRED_FRAMES);
     match *supported {
         SupportedBufferSize::Range { min, max } if min <= max => {

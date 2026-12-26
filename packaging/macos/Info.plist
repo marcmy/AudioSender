@@ -29,6 +29,9 @@
 	<!-- Shown by macOS 15 and later when the app first looks for a sender. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>AudioSender receives sound from another computer on your network.</string>
+	<!-- Shown when the microphone is first turned on. Without it macOS ends the program. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AudioSender sends your voice to the other computer when you turn on Send microphone.</string>
 	<!-- Timers must stay precise while the window is hidden. -->
 	<key>LSAppNapIsDisabled</key>
 	<true/>

@@ -1,5 +1,5 @@
 use super::settings::{self, Outcome};
-use crate::audio::{capture, output};
+use crate::audio::{capture, input, output};
 use crate::config::{AppMode, Config};
 use crate::engine::{Engine, Health, Summary};
 use crate::platform::startup;
@@ -24,10 +24,12 @@ pub struct App {
     login_error: Option<String>,
     capture_devices: DeviceList,
     output_devices: DeviceList,
+    microphones: DeviceList,
     /// Edited copy while the settings window is open.
     settings: Option<Config>,
     rate: PacketRate,
     level: f32,
+    microphone_level: f32,
     #[cfg(windows)]
     tray: Option<crate::platform::tray::Tray>,
     start_minimized: bool,
@@ -56,9 +58,11 @@ impl App {
             login_error: None,
             capture_devices,
             output_devices: DeviceList::new(|| output::system().devices()),
+            microphones: DeviceList::new(|| input::system().devices()),
             settings: None,
             rate: PacketRate::default(),
             level: 0.0,
+            microphone_level: 0.0,
             #[cfg(windows)]
             tray: None,
             start_minimized,
@@ -133,6 +137,11 @@ impl App {
     }
 
     fn stop(&mut self) {
+        // Starting again is a new session; do not carry microphone consent over.
+        if self.config.send_microphone {
+            self.config.send_microphone = false;
+            self.changed();
+        }
         let engine = lock(&self.engine).take();
         // Closing a Bluetooth device can take a moment.
         std::thread::spawn(move || drop(engine));
@@ -246,6 +255,7 @@ impl App {
                 ui.radio_value(&mut self.mode, AppMode::Client, "🎧 Client");
             });
             if self.mode != before {
+                self.config.send_microphone = false;
                 self.config.last_mode = self.mode;
                 self.changed();
             }
@@ -257,8 +267,12 @@ impl App {
         match self.mode {
             AppMode::Server => {
                 ui.label("Audio Device:");
-                changed |=
-                    self.capture_devices.combo(ui, "capture", &mut self.config.capture_device);
+                changed |= self.capture_devices.combo(
+                    ui,
+                    "capture",
+                    SYSTEM_DEFAULT,
+                    &mut self.config.capture_device,
+                );
             }
             AppMode::Client => {
                 let idle = !self.is_running();
@@ -267,11 +281,34 @@ impl App {
                     let field = egui::TextEdit::singleline(&mut self.config.last_server_ip)
                         .desired_width(200.0)
                         .hint_text("Auto-discover or enter IP");
-                    changed |= ui.add_enabled(idle, field).changed();
+                    if ui.add_enabled(idle, field).changed() {
+                        self.config.send_microphone = false;
+                        changed = true;
+                    }
                 });
                 ui.add_space(8.0);
                 ui.label("Output Device:");
-                changed |= self.output_devices.combo(ui, "output", &mut self.config.output_device);
+                changed |= self.output_devices.combo(
+                    ui,
+                    "output",
+                    SYSTEM_DEFAULT,
+                    &mut self.config.output_device,
+                );
+                ui.add_space(8.0);
+                changed |= ui
+                    .checkbox(&mut self.config.send_microphone, "🎤 Send microphone")
+                    .on_hover_text(
+                        "For voice chat on the other computer. It arrives there as the \
+                         microphone \"CABLE Output\" (VB-CABLE). You must turn it on again \
+                         after a reconnect.",
+                    )
+                    .changed();
+                changed |= self.microphones.combo(
+                    ui,
+                    "microphone",
+                    "Automatic (built-in if there is one)",
+                    &mut self.config.microphone_device,
+                );
             }
         }
         ui.add_space(8.0);
@@ -290,16 +327,24 @@ impl App {
     }
 
     fn status_rows(&mut self, ui: &mut egui::Ui) {
-        let (summary, peak) = match &*lock(&self.engine) {
-            Some(e) => (Some(e.summary()), e.take_peak()),
-            None => (None, 0.0),
+        let (summary, peak, microphone_peak) = match &*lock(&self.engine) {
+            Some(e) => (Some(e.summary()), e.take_peak(), e.take_microphone_peak()),
+            None => (None, 0.0, 0.0),
         };
         // Falls gradually, so that short sounds remain visible.
         self.level = peak.max(self.level * 0.8);
+        self.microphone_level = microphone_peak.max(self.microphone_level * 0.8);
         ui.horizontal(|ui| {
             ui.label("Level:");
             level_meter(ui, self.level);
         });
+        if self.mode == AppMode::Client && self.config.send_microphone {
+            ui.horizontal(|ui| {
+                ui.label("Mic:");
+                ui.add_space(9.0);
+                level_meter(ui, self.microphone_level);
+            });
+        }
         ui.add_space(8.0);
 
         let error = self.error.as_ref().or(self.login_error.as_ref());
@@ -371,7 +416,7 @@ impl App {
 
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(edited) = &mut self.settings else { return };
-        match settings::show(ctx, edited, self.mode) {
+        match settings::show(ctx, edited, self.mode, &mut self.output_devices) {
             Outcome::Open => {}
             Outcome::Cancel => self.settings = None,
             Outcome::Save => {
@@ -381,6 +426,8 @@ impl App {
                     last_mode: self.config.last_mode,
                     capture_device: self.config.capture_device.take(),
                     output_device: self.config.output_device.take(),
+                    send_microphone: self.config.send_microphone,
+                    microphone_device: self.config.microphone_device.take(),
                     last_server_ip: std::mem::take(&mut self.config.last_server_ip),
                     send_volume: self.config.send_volume,
                     last_volume: self.config.last_volume,
@@ -434,6 +481,7 @@ fn help(ui: &mut egui::Ui) {
     ui.collapsing("ℹ Help", |ui| {
         ui.label("• Server: Stream audio FROM this computer");
         ui.label("• Client: Receive audio ON this computer");
+        ui.label("• Microphone: the client's arrives on the server as \"CABLE Output\"");
         ui.add_space(4.0);
         if cfg!(windows) {
             ui.label("💡 Use tray icon to restore hidden window");
@@ -443,13 +491,19 @@ fn help(ui: &mut egui::Ui) {
                 "💡 If nothing is found, allow AudioSender in System Settings > \
                  Privacy & Security > Local Network",
             );
+            ui.label(
+                "💡 If the Mic meter stays empty, allow AudioSender in System Settings > \
+                 Privacy & Security > Microphone",
+            );
         }
     });
 }
 
 // ---- Device lists ----------------------------------------------------------------------------
 
-struct DeviceList {
+const SYSTEM_DEFAULT: &str = "System default";
+
+pub(crate) struct DeviceList {
     names: Vec<String>,
     list: fn() -> anyhow::Result<Vec<String>>,
     was_open: bool,
@@ -460,12 +514,17 @@ impl DeviceList {
         Self { names: list().unwrap_or_default(), list, was_open: false }
     }
 
-    /// Lets the user pick a device or the system default. Returns whether the choice changed.
-    fn combo(&mut self, ui: &mut egui::Ui, id: &str, choice: &mut Option<String>) -> bool {
-        const DEFAULT: &str = "System default";
+    /// Lets the user pick a device, or `default`. Returns whether the choice changed.
+    pub(crate) fn combo(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        default: &str,
+        choice: &mut Option<String>,
+    ) -> bool {
         let before = choice.clone();
         let text = match &*choice {
-            None => DEFAULT.to_owned(),
+            None => default.to_owned(),
             Some(name) if self.names.contains(name) => name.clone(),
             Some(name) => format!("{name} (not connected)"),
         };
@@ -478,7 +537,7 @@ impl DeviceList {
                     // Devices come and go, headphones in particular.
                     self.names = (self.list)().unwrap_or_default();
                 }
-                ui.selectable_value(choice, None, DEFAULT);
+                ui.selectable_value(choice, None, default);
                 for name in &self.names {
                     ui.selectable_value(choice, Some(name.clone()), name);
                 }

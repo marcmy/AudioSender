@@ -19,6 +19,8 @@ const TYPE_HELLO: u8 = 0x01;
 const TYPE_BYE: u8 = 0x02;
 const TYPE_AUDIO: u8 = 0x10;
 const TYPE_WELCOME: u8 = 0x11;
+/// Receiver -> sender: what the receiver's microphone hears. 0.2.0 senders ignore it.
+const TYPE_MICROPHONE: u8 = 0x20;
 
 /// Announcement broadcast by senders, as JSON.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -77,6 +79,9 @@ pub struct Welcome {
     pub server_us: u64,
     pub codec: Codec,
     pub frame_samples: u16,
+    /// The sender plays microphone audio from receivers. Added after 0.2.0, whose shorter
+    /// message decodes as `false`.
+    pub accepts_microphone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,7 +169,7 @@ impl ClientMessage {
 }
 
 impl Welcome {
-    /// Writes the message and returns its length (36 bytes).
+    /// Writes the message and returns its length (37 bytes).
     pub fn encode(&self, buf: &mut [u8]) -> usize {
         let mut w = Writer(buf, 0);
         w.put(MAGIC)
@@ -173,7 +178,8 @@ impl Welcome {
             .put(self.stream_id.to_le_bytes())
             .put(self.session.to_le_bytes())
             .put(self.echo_us.to_le_bytes())
-            .put(self.server_us.to_le_bytes());
+            .put(self.server_us.to_le_bytes())
+            .put([self.accepts_microphone as u8]);
         w.1
     }
 }
@@ -181,9 +187,18 @@ impl Welcome {
 impl AudioHeader {
     /// Writes [`AUDIO_HEADER_LEN`] bytes; the payload follows directly.
     pub fn encode(&self, buf: &mut [u8]) {
+        self.encode_as(TYPE_AUDIO, buf);
+    }
+
+    /// The same for microphone audio, which goes from receiver to sender.
+    pub fn encode_microphone(&self, buf: &mut [u8]) {
+        self.encode_as(TYPE_MICROPHONE, buf);
+    }
+
+    fn encode_as(&self, kind: u8, buf: &mut [u8]) {
         Writer(buf, 0)
             .put(MAGIC)
-            .put([TYPE_AUDIO, self.codec as u8])
+            .put([kind, self.codec as u8])
             .put(self.frame_samples.to_le_bytes())
             .put(self.stream_id.to_le_bytes())
             .put(self.sequence.to_le_bytes())
@@ -219,6 +234,7 @@ impl<'a> ServerMessage<'a> {
                 server_us: r.u64()?,
                 codec,
                 frame_samples,
+                accepts_microphone: r.u8() == Some(1),
             })),
             _ => None,
         }
@@ -231,6 +247,22 @@ impl<'a> ServerMessage<'a> {
         let len = r.u16()? as usize;
         (len > 0 && r.0.len() == len).then_some(Self::LegacyAudio { sequence, payload: r.0 })
     }
+}
+
+/// Reads microphone audio sent by a receiver.
+pub fn decode_microphone(data: &[u8]) -> Option<(AudioHeader, &[u8])> {
+    let mut r = Reader(data.strip_prefix(&MAGIC)?);
+    if r.u8()? != TYPE_MICROPHONE {
+        return None;
+    }
+    let header = AudioHeader {
+        codec: Codec::from_wire(r.u8()?)?,
+        frame_samples: r.u16()?,
+        stream_id: r.u32()?,
+        sequence: r.u32()?,
+        capture_us: r.u64()?,
+    };
+    (!r.0.is_empty()).then_some((header, r.0))
 }
 
 /// Writes a complete version 0.1.0 audio packet and returns its length.

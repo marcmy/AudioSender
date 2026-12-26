@@ -30,6 +30,10 @@ pub struct Config {
     /// Device whose sound is sent; none for the system default.
     pub capture_device: Option<String>,
     pub send_volume: f32,
+    /// Play microphones that receivers send.
+    pub play_microphone: bool,
+    /// Where to play them; none for VB-CABLE.
+    pub microphone_output: Option<String>,
 
     // Receiving
     /// Format to ask for; none leaves it to the sender.
@@ -44,6 +48,11 @@ pub struct Config {
     /// Empty for automatic discovery.
     pub last_server_ip: String,
     pub last_volume: f32,
+    /// Send this computer's microphone to the sender. Consent is never persisted.
+    #[serde(skip)]
+    pub send_microphone: bool,
+    /// None for the built-in microphone where there is one, otherwise the system default.
+    pub microphone_device: Option<String>,
 
     // Application
     pub last_mode: AppMode,
@@ -77,6 +86,8 @@ impl Default for Config {
             frame_ms: FrameDuration::Ms5,
             capture_device: None,
             send_volume: 1.0,
+            play_microphone: true,
+            microphone_output: None,
             receive_codec: None,
             buffer_size_ms: 5,
             buffer_max_ms: 80,
@@ -84,6 +95,8 @@ impl Default for Config {
             device_buffer_frames: None,
             last_server_ip: String::new(),
             last_volume: 0.8,
+            send_microphone: false,
+            microphone_device: None,
             last_mode: if crate::audio::capture::SUPPORTED {
                 AppMode::Server
             } else {
@@ -189,6 +202,8 @@ impl Config {
             frame: self.frame_ms,
             bitrate_bps: self.bitrate_kbps as i32 * 1000,
             gain: self.send_volume,
+            play_microphone: self.play_microphone,
+            microphone_output: self.microphone_output.clone(),
         }
     }
 
@@ -200,6 +215,8 @@ impl Config {
             safety_ms: self.buffer_size_ms as f32,
             max_ms: self.buffer_max_ms as f32,
             volume: self.last_volume,
+            microphone: self.send_microphone,
+            microphone_device: self.microphone_device.clone(),
         }
     }
 }

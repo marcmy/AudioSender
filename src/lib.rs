@@ -12,6 +12,7 @@ pub mod audio;
 pub mod config;
 pub mod engine;
 pub mod gui;
+pub mod microphone;
 pub mod network;
 pub mod platform;
 pub mod receiver;

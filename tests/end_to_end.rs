@@ -4,13 +4,16 @@
 use anyhow::Result;
 use audio_sender::audio::capture::{Capture, CaptureBackend, CaptureSource};
 use audio_sender::audio::codec::OpusEncoder;
+use audio_sender::audio::input::{InputBackend, InputInfo, MicWriter, OpenInput};
 use audio_sender::audio::output::{OpenOutput, OutputBackend, OutputInfo};
+use audio_sender::audio::player::{DeviceChoice, Fallback, Player};
 use audio_sender::audio::playout::{playout, PlayoutShared, RingWriter};
 use audio_sender::audio::types::FrameDuration;
+use audio_sender::microphone::{Microphone, Peer};
 use audio_sender::network::link::LinkState;
 use audio_sender::network::protocol::*;
 use audio_sender::network::session::MAX_SESSIONS;
-use audio_sender::receiver::{Receiver, ReceiverSettings, ReceiverStatus, Source};
+use audio_sender::receiver::{MicrophoneState, Receiver, ReceiverSettings, ReceiverStatus, Source};
 use audio_sender::sender::{Sender, SenderOptions, SenderSettings};
 use audio_sender::time::now_us;
 use std::net::{SocketAddr, UdpSocket};
@@ -88,6 +91,8 @@ struct Speaker {
     break_it: Arc<AtomicBool>,
     /// Makes the running device stop calling back without an error.
     freeze_it: Arc<AtomicBool>,
+    /// Further devices it claims to have.
+    more_devices: Vec<String>,
 }
 
 struct Running(Arc<AtomicBool>);
@@ -100,7 +105,7 @@ impl Drop for Running {
 
 impl OutputBackend for Speaker {
     fn devices(&self) -> Result<Vec<String>> {
-        Ok(vec!["Speaker".into()])
+        Ok([vec!["Speaker".into()], self.more_devices.clone()].concat())
     }
     fn open(
         &self,
@@ -153,6 +158,11 @@ impl Speaker {
         self.peak() > 0.4
     }
 
+    /// How many outputs were opened.
+    fn opened(&self) -> usize {
+        self.peaks.lock().unwrap().len()
+    }
+
     /// Whether the `n`th output opened, counting from 1, is the newest and plays. Looked at in
     /// one go, so that the sound of an output opened in between does not count for it.
     fn plays_through(&self, n: usize) -> bool {
@@ -178,6 +188,8 @@ fn sender_settings() -> SenderSettings {
         frame: FrameDuration::Ms5,
         bitrate_bps: 192_000,
         gain: 1.0,
+        play_microphone: true,
+        microphone_output: None,
     }
 }
 
@@ -199,6 +211,8 @@ fn receiver_settings() -> ReceiverSettings {
         safety_ms: 10.0,
         max_ms: 100.0,
         volume: 1.0,
+        microphone: false,
+        microphone_device: None,
     }
 }
 
@@ -689,6 +703,539 @@ fn sound_returns_after_a_long_outage() {
     thread::sleep(Duration::from_millis(500));
     let buffered = receiver.status().playout.buffered_ms;
     assert!(buffered < 100.0, "the outage must not leave a backlog, but {buffered} ms remain");
+}
+
+// ---- Microphone: receiver to sender ---------------------------------------------------------
+
+/// Records a 440 Hz tone at 44.1 kHz, 10 ms per callback, like a real microphone would.
+#[derive(Default)]
+struct FakeMic {
+    opened: AtomicU32,
+    open_now: Arc<AtomicU32>,
+    names: Mutex<Vec<Option<String>>>,
+}
+
+impl InputBackend for FakeMic {
+    fn devices(&self) -> Result<Vec<String>> {
+        Ok(vec!["Fake mic".into()])
+    }
+    fn open(&self, device: Option<&str>, mut writer: MicWriter) -> Result<OpenInput> {
+        self.opened.fetch_add(1, SeqCst);
+        self.open_now.fetch_add(1, SeqCst);
+        self.names.lock().unwrap().push(device.map(str::to_owned));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, open_now) = (stop.clone(), self.open_now.clone());
+        thread::spawn(move || {
+            let (mut next, mut frame) = (Instant::now(), 0u64);
+            while !stopped.load(SeqCst) {
+                next += Duration::from_millis(10);
+                wait_until(next);
+                let block: Vec<f32> = (frame..frame + 441)
+                    .flat_map(|n| {
+                        let s = (n as f64 * 440.0 * std::f64::consts::TAU / 44_100.0).sin();
+                        [s as f32 * 0.5; 2]
+                    })
+                    .collect();
+                frame += 441;
+                writer.write(&block, 2, now_us().saturating_sub(10_000));
+            }
+            open_now.fetch_sub(1, SeqCst);
+        });
+        let info = InputInfo { device: "Fake mic".into(), sample_rate: 44_100, channels: 2 };
+        Ok(OpenInput::new(info, Box::new(Running(stop)), Arc::default()))
+    }
+}
+
+/// Microphone audio received by [`FakeSender`], with the sender's clock when it arrived.
+struct Heard {
+    header: AudioHeader,
+    payload: Vec<u8>,
+    at_us: u64,
+}
+
+/// Answers hellos like a sender whose clock is 100 s ahead, and keeps microphone audio.
+struct FakeSender {
+    addr: SocketAddr,
+    heard: Arc<Mutex<Vec<Heard>>>,
+    stop: Arc<AtomicBool>,
+    stream_id: Arc<AtomicU32>,
+    disconnected: Arc<AtomicBool>,
+}
+
+const FAKE_SENDER_AHEAD_US: u64 = 100_000_000;
+
+impl FakeSender {
+    fn start(accepts_microphone: bool) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (heard, stop) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
+        let (keep, stopped) = (heard.clone(), stop.clone());
+        let (stream_id, disconnected) =
+            (Arc::new(AtomicU32::new(1)), Arc::new(AtomicBool::new(false)));
+        let (stream, down) = (stream_id.clone(), disconnected.clone());
+        thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stopped.load(SeqCst) {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
+                if down.load(SeqCst) {
+                    continue;
+                }
+                let clock = now_us() + FAKE_SENDER_AHEAD_US;
+                if let Some((header, payload)) = decode_microphone(&buf[..n]) {
+                    let payload = payload.to_vec();
+                    keep.lock().unwrap().push(Heard { header, payload, at_us: clock });
+                } else if let Some(ClientMessage::Hello { session, client_us, .. }) =
+                    ClientMessage::decode(&buf[..n])
+                {
+                    let welcome = Welcome {
+                        stream_id: stream.load(SeqCst),
+                        session,
+                        echo_us: client_us,
+                        server_us: clock,
+                        codec: Codec::Opus,
+                        frame_samples: 240,
+                        accepts_microphone,
+                    };
+                    let n = welcome.encode(&mut buf);
+                    let _ = socket.send_to(&buf[..n], from);
+                }
+            }
+        });
+        Self { addr, heard, stop, stream_id, disconnected }
+    }
+
+    fn heard(&self) -> usize {
+        self.heard.lock().unwrap().len()
+    }
+}
+
+impl Drop for FakeSender {
+    fn drop(&mut self) {
+        self.stop.store(true, SeqCst);
+    }
+}
+
+fn start_receiver_with_microphone(sender: SocketAddr, mic: &Arc<FakeMic>, on: bool) -> Receiver {
+    let settings = ReceiverSettings { microphone: on, ..receiver_settings() };
+    let speaker = Arc::new(Speaker::default());
+    Receiver::start_with_microphone(
+        Source::Address(sender.to_string()),
+        settings,
+        speaker,
+        mic.clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn microphone_reaches_the_sender_with_its_capture_time() {
+    let (sender, mic) = (FakeSender::start(true), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, true);
+    wait_for("a second of microphone audio", || sender.heard() >= 200);
+
+    let heard = sender.heard.lock().unwrap();
+    let mut decoder = audio_sender::audio::codec::OpusDecoder::new().unwrap();
+    let mut pcm = [0f32; 960];
+    let mut loudest = 0f32;
+    for (i, h) in heard.iter().enumerate() {
+        assert_eq!((h.header.codec, h.header.frame_samples), (Codec::Opus, 240));
+        assert_eq!(h.header.sequence, heard[0].header.sequence + i as u32, "no gaps on loopback");
+        assert_eq!(decoder.decode(&h.payload, &mut pcm).unwrap(), 240);
+        if i > 10 {
+            loudest = pcm.iter().fold(loudest, |a, s| a.max(s.abs()));
+        }
+        // On the sender's clock, and in the past when it arrives.
+        let age_ms = (h.at_us as f64 - h.header.capture_us as f64) / 1000.0;
+        assert!((0.0..200.0).contains(&age_ms), "packet {i} arrived {age_ms} ms after capture");
+    }
+    assert!((0.4..0.6).contains(&loudest), "the tone comes through: {loudest}");
+    drop(heard);
+
+    let s = receiver.status().microphone;
+    assert_eq!(s.state, MicrophoneState::Sending);
+    assert_eq!(s.input.unwrap().device, "Fake mic");
+    assert!(s.error.is_none());
+    assert!(receiver.take_microphone_peak() > 0.4);
+    assert_eq!(*mic.names.lock().unwrap(), [None], "the built-in microphone, if any");
+}
+
+#[test]
+fn microphone_is_only_open_while_turned_on() {
+    let (sender, mic) = (FakeSender::start(true), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, false);
+    wait_for("connected", || connected(&receiver.status()));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(mic.opened.load(SeqCst), 0, "off by default, so nothing records");
+    assert_eq!(sender.heard(), 0);
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::Off);
+
+    let on = ReceiverSettings { microphone: true, ..receiver_settings() };
+    receiver.update(on.clone());
+    wait_for("microphone audio", || sender.heard() > 20);
+
+    receiver.update(ReceiverSettings { microphone: false, ..on.clone() });
+    wait_for("microphone closed", || mic.open_now.load(SeqCst) == 0);
+    thread::sleep(Duration::from_millis(100));
+    let heard = sender.heard();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(sender.heard(), heard, "nothing more is sent");
+
+    let chosen = ReceiverSettings { microphone_device: Some("USB".into()), ..on };
+    receiver.update(chosen);
+    wait_for("reopened", || mic.opened.load(SeqCst) == 2);
+    assert_eq!(*mic.names.lock().unwrap(), [None, Some("USB".into())]);
+}
+
+#[test]
+fn microphone_does_not_restart_without_consent_when_sender_stream_changes() {
+    let (sender, mic) = (FakeSender::start(true), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, true);
+    wait_for("microphone audio", || sender.heard() > 20);
+
+    // A different server instance can reuse exactly the same address and port.
+    sender.stream_id.store(2, SeqCst);
+    wait_for("microphone closed", || mic.open_now.load(SeqCst) == 0);
+    wait_for("consent revoked", || {
+        receiver.status().microphone.state == MicrophoneState::NeedsConsent
+    });
+    let opened = mic.opened.load(SeqCst);
+    thread::sleep(Duration::from_millis(100));
+    let heard = sender.heard();
+
+    // Volume/device changes pass the old enabled setting through Receiver::update.
+    receiver.update(ReceiverSettings { microphone: true, volume: 0.5, ..receiver_settings() });
+    thread::sleep(Duration::from_millis(1300));
+    assert_eq!(mic.opened.load(SeqCst), opened, "must not resume capture");
+    assert_eq!(sender.heard(), heard, "must not send to the new session");
+
+    receiver.update(receiver_settings());
+    receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
+    wait_for("microphone after explicit consent", || sender.heard() > heard + 20);
+    assert_eq!(mic.opened.load(SeqCst), opened + 1);
+}
+
+#[test]
+fn microphone_stays_off_after_network_loss_even_if_the_same_sender_returns() {
+    let (sender, mic) = (FakeSender::start(true), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, true);
+    wait_for("microphone audio", || sender.heard() > 20);
+    sender.disconnected.store(true, SeqCst);
+    wait_for("connection lost", || receiver.status().state == LinkState::Reconnecting);
+    wait_for("microphone closed", || mic.open_now.load(SeqCst) == 0);
+    let heard = sender.heard();
+
+    // Explicitly toggling during an outage must not pre-authorize a later connection.
+    receiver.update(receiver_settings());
+    receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::NeedsConsent);
+    sender.disconnected.store(false, SeqCst);
+    wait_for("ordinary audio connection restored", || connected(&receiver.status()));
+    thread::sleep(Duration::from_millis(1300));
+    assert_eq!(mic.open_now.load(SeqCst), 0);
+    assert_eq!(sender.heard(), heard, "reconnecting must not send microphone audio");
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::NeedsConsent);
+
+    receiver.update(receiver_settings());
+    receiver.update(ReceiverSettings { microphone: true, ..receiver_settings() });
+    wait_for("microphone after explicit consent", || sender.heard() > heard + 20);
+}
+
+#[test]
+fn modern_sender_replacing_legacy_sender_must_not_inherit_consent() {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mic = Arc::new(FakeMic::default());
+    let receiver = start_receiver_with_microphone(sender.local_addr().unwrap(), &mic, true);
+    let mut buf = [0u8; 2048];
+    let (client, session, echo_us) = loop {
+        let (n, from) = sender.recv_from(&mut buf).unwrap();
+        if let Some(ClientMessage::Hello { session, client_us, .. }) =
+            ClientMessage::decode(&buf[..n])
+        {
+            break (from, session, client_us);
+        }
+    };
+    let mut encoder = OpusEncoder::new(64_000).unwrap();
+    let mut packet = [0u8; 1400];
+    let n = encoder.encode(&[0.0; 480], &mut packet).unwrap();
+    let n = encode_legacy_audio(&mut buf, 0, 0, &packet[..n]);
+    sender.send_to(&buf[..n], client).unwrap();
+    wait_for("legacy connection", || {
+        let s = receiver.status();
+        connected(&s) && s.legacy
+    });
+    assert_eq!(mic.opened.load(SeqCst), 0);
+
+    let welcome = Welcome {
+        stream_id: 1,
+        session,
+        echo_us,
+        server_us: now_us() + FAKE_SENDER_AHEAD_US,
+        codec: Codec::Opus,
+        frame_samples: 240,
+        accepts_microphone: true,
+    };
+    let n = welcome.encode(&mut buf);
+    sender.send_to(&buf[..n], client).unwrap();
+    wait_for("modern connection", || {
+        let s = receiver.status();
+        connected(&s) && !s.legacy
+    });
+    assert_eq!(receiver.status().microphone.state, MicrophoneState::NeedsConsent);
+    assert_eq!(mic.opened.load(SeqCst), 0);
+}
+
+#[test]
+fn switching_peer_cannot_send_audio_until_explicit_enable() {
+    let (first, second) = (FakeSender::start(true), FakeSender::start(true));
+    let mic = Arc::new(FakeMic::default());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let microphone = Microphone::start(socket, mic.clone(), true, None).unwrap();
+    let handle = microphone.peer();
+    let peer = |addr| Peer {
+        addr: Some(addr),
+        accepts_microphone: true,
+        clock_offset_us: Some(FAKE_SENDER_AHEAD_US as i64),
+    };
+    handle.set(peer(first.addr));
+    wait_for("first peer receives audio", || first.heard() > 20);
+
+    // No intervening disconnected state is visible to the microphone worker.
+    handle.set(peer(second.addr));
+    wait_for("input closed", || mic.open_now.load(SeqCst) == 0);
+    microphone.update(true, Some("USB".into()));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(second.heard(), 0);
+    assert_eq!(mic.open_now.load(SeqCst), 0);
+
+    microphone.update(false, Some("USB".into()));
+    microphone.update(true, Some("USB".into()));
+    wait_for("second peer receives audio after consent", || second.heard() > 20);
+    assert_eq!(*mic.names.lock().unwrap(), [None, Some("USB".into())]);
+}
+
+#[test]
+fn sender_that_cannot_play_a_microphone_is_sent_none() {
+    let (sender, mic) = (FakeSender::start(false), Arc::new(FakeMic::default()));
+    let receiver = start_receiver_with_microphone(sender.addr, &mic, true);
+    wait_for("connected", || connected(&receiver.status()));
+    wait_for("refusal shown", || receiver.status().microphone.state == MicrophoneState::Refused);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(mic.opened.load(SeqCst), 0);
+    assert_eq!(sender.heard(), 0);
+}
+
+/// Records 300 frames, which is one 5 ms packet and part of another, pauses for 300 ms (a
+/// device that stalled), then records on in 10 ms blocks.
+struct StallingMic(u32);
+
+impl InputBackend for StallingMic {
+    fn devices(&self) -> Result<Vec<String>> {
+        Ok(vec!["Stalling mic".into()])
+    }
+    fn open(&self, _device: Option<&str>, mut writer: MicWriter) -> Result<OpenInput> {
+        let rate = self.0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::spawn(move || {
+            let us = |frames: usize| frames as u64 * 1_000_000 / rate as u64;
+            let start = now_us();
+            for i in 0..3 {
+                writer.write(&[0.5f32; 100], 1, start + us(i * 100));
+            }
+            thread::sleep(Duration::from_millis(300));
+            let (mut next, resumed) = (Instant::now(), now_us());
+            let block = rate as usize / 100;
+            for i in 0.. {
+                if stopped.load(SeqCst) {
+                    return;
+                }
+                writer.write(&vec![0.5f32; block], 1, resumed + us(i * block));
+                next += Duration::from_millis(10);
+                wait_until(next);
+            }
+        });
+        let info = InputInfo { device: "Stalling mic".into(), sample_rate: rate, channels: 1 };
+        Ok(OpenInput::new(info, Box::new(Running(stop)), Arc::default()))
+    }
+}
+
+#[test]
+fn sound_from_before_a_microphone_stall_is_not_timed_as_after_it() {
+    // At 44.1 kHz the sound also passes through the resampler, which holds some of it back.
+    for rate in [48_000, 44_100] {
+        let sender = FakeSender::start(true);
+        let mic = Arc::new(StallingMic(rate));
+        let settings = ReceiverSettings { microphone: true, ..receiver_settings() };
+        let _receiver = Receiver::start_with_microphone(
+            Source::Address(sender.addr.to_string()),
+            settings,
+            Arc::new(Speaker::default()),
+            mic,
+        )
+        .unwrap();
+        wait_for("sound after the stall", || sender.heard() >= 40);
+        let mut times: Vec<_> = sender
+            .heard
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| (h.header.sequence, h.header.capture_us))
+            .collect();
+        times.sort();
+        let stall = times.windows(2).position(|w| w[1].1 - w[0].1 > 100_000).expect("a stall");
+        // 300 frames fill one packet. A second one timed before the stall would hold sound
+        // from after it.
+        assert!(stall < 1, "{rate} Hz: {} packets before the stall: {times:?}", stall + 1);
+    }
+}
+
+const CABLE: &str = "CABLE Input (VB-Audio Virtual Cable)";
+
+/// A sender whose computer has VB-CABLE installed, or not.
+fn start_sender_with_cable(settings: SenderSettings, cable: bool) -> (Sender, Arc<Speaker>) {
+    let more_devices = if cable { vec![CABLE.to_owned()] } else { vec![] };
+    let speaker = Arc::new(Speaker { more_devices, ..Speaker::default() });
+    let options = SenderOptions {
+        name: "test".into(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        announce: false,
+    };
+    let tone = Arc::new(Tone::default());
+    let sender =
+        Sender::start_with_microphone_output(options, settings, tone, speaker.clone()).unwrap();
+    (sender, speaker)
+}
+
+#[test]
+fn microphone_plays_into_vb_cable_on_the_sender() {
+    let (sender, cable) = start_sender_with_cable(sender_settings(), true);
+    let mic = Arc::new(FakeMic::default());
+    let _receiver = start_receiver_with_microphone(sender.local_addr(), &mic, true);
+    wait_for("the microphone in VB-CABLE", || cable.is_playing());
+    assert_eq!(*cable.names.lock().unwrap(), [Some(CABLE.to_owned())], "found by itself");
+    wait_for("a latency reading", || {
+        sender.status().microphone.is_some_and(|m| m.latency_ms.is_some())
+    });
+    let m = sender.status().microphone.unwrap();
+    assert!(m.from.ip().is_loopback());
+    assert_eq!(m.output.unwrap().device, "Speaker");
+    assert!(m.error.is_none());
+    let latency = m.latency_ms.unwrap();
+    assert!((1.0..150.0).contains(&latency), "{latency}");
+}
+
+#[test]
+fn without_vb_cable_the_sender_says_what_to_install() {
+    let (sender, cable) = start_sender_with_cable(sender_settings(), false);
+    let mic = Arc::new(FakeMic::default());
+    let _receiver = start_receiver_with_microphone(sender.local_addr(), &mic, true);
+    wait_for("advice", || {
+        let m = sender.status().microphone;
+        m.and_then(|m| m.error).is_some_and(|e| e.contains("VB-CABLE"))
+    });
+    assert_eq!(cable.opened(), 0, "never into the speakers instead");
+}
+
+#[test]
+fn microphone_goes_where_the_sender_chooses() {
+    let settings =
+        SenderSettings { microphone_output: Some("Speaker".into()), ..sender_settings() };
+    let (sender, cable) = start_sender_with_cable(settings, true);
+    let mic = Arc::new(FakeMic::default());
+    let _receiver = start_receiver_with_microphone(sender.local_addr(), &mic, true);
+    wait_for("the microphone", || cable.is_playing());
+    sender.update(SenderSettings { microphone_output: None, ..sender_settings() });
+    wait_for("moved to VB-CABLE", || cable.plays_through(2));
+    assert_eq!(*cable.names.lock().unwrap(), [Some("Speaker".into()), Some(CABLE.into())]);
+}
+
+#[test]
+fn sender_can_turn_microphones_off() {
+    let settings = SenderSettings { play_microphone: false, ..sender_settings() };
+    let (sender, cable) = start_sender_with_cable(settings, true);
+    let mic = Arc::new(FakeMic::default());
+    let receiver = start_receiver_with_microphone(sender.local_addr(), &mic, true);
+    wait_for("refusal", || receiver.status().microphone.state == MicrophoneState::Refused);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!((mic.opened.load(SeqCst), cable.opened()), (0, 0));
+    assert!(sender.status().microphone.is_none());
+}
+
+/// One microphone packet of 5 ms.
+fn microphone_packet(encoder: &mut OpusEncoder, sequence: u32, buf: &mut [u8]) -> usize {
+    let header = AudioHeader {
+        codec: Codec::Opus,
+        frame_samples: 240,
+        stream_id: 5,
+        sequence,
+        capture_us: 0,
+    };
+    header.encode_microphone(buf);
+    AUDIO_HEADER_LEN + encoder.encode(&[0.5f32; 480], &mut buf[AUDIO_HEADER_LEN..]).unwrap()
+}
+
+#[test]
+fn output_opens_as_soon_as_the_microphone_arrives() {
+    // Nothing comes from a microphone in advance, so the first words go missing while the
+    // device is opened. The output thread must not finish a nap first.
+    let speaker = Arc::new(Speaker::default());
+    let playout = Arc::new(PlayoutShared::new(10.0, 100.0));
+    let (_player, mut feed) =
+        Player::start(speaker.clone(), DeviceChoice::default(), Fallback::SystemDefault, playout)
+            .unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let mut encoder = OpusEncoder::new(64_000).unwrap();
+    let mut packet = [0u8; 1400];
+    let n = microphone_packet(&mut encoder, 0, &mut packet);
+    let (header, payload) = decode_microphone(&packet[..n]).unwrap();
+    let start = Instant::now();
+    feed.on_audio(&header, payload, now_us(), None);
+    wait_for("opened", || speaker.opened() == 1);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_millis(40), "opened after {waited:?}");
+}
+
+#[test]
+fn full_sender_does_not_ask_for_a_microphone() {
+    // At its limit the sender neither streams to nor listens to a newcomer, so it does not
+    // welcome one either, which is what would ask for its microphone.
+    let (sender, _cable) = start_sender_with_cable(sender_settings(), true);
+    let welcome = |session: u64| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut buf = [0u8; 2048];
+        let hello = ClientMessage::Hello { session, codec: None, client_us: 1 };
+        let n = hello.encode(&mut buf);
+        socket.send_to(&buf[..n], sender.local_addr()).unwrap();
+        while let Ok((n, _)) = socket.recv_from(&mut buf) {
+            if let Some(ServerMessage::Welcome(w)) = ServerMessage::decode(&buf[..n]) {
+                return (socket, Some(w.accepts_microphone));
+            }
+        }
+        (socket, None)
+    };
+    let admitted: Vec<_> = (1..=MAX_SESSIONS as u64).map(welcome).collect();
+    assert!(admitted.iter().all(|(_, accepts)| *accepts == Some(true)));
+    let (_socket, accepts) = welcome(1000);
+    assert_eq!(accepts, None, "it would ignore that microphone");
+}
+
+#[test]
+fn microphone_from_a_stranger_is_ignored() {
+    let (sender, cable) = start_sender_with_cable(sender_settings(), true);
+    let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut encoder = OpusEncoder::new(64_000).unwrap();
+    let mut packet = [0u8; 1400];
+    for sequence in 0..200 {
+        let n = microphone_packet(&mut encoder, sequence, &mut packet);
+        stranger.send_to(&packet[..n], sender.local_addr()).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(cable.opened(), 0);
+    assert!(sender.status().microphone.is_none());
 }
 
 #[test]

@@ -1,8 +1,10 @@
 pub mod capture;
 pub mod codec;
 pub mod decoder;
+pub mod input;
 pub mod output;
 pub mod packetizer;
+pub mod player;
 pub mod playout;
 pub mod reorder;
 pub mod resampler;

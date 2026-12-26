@@ -51,6 +51,16 @@ impl ClockSync {
         self.best().map(|e| server_us as i64 - e.offset_us)
     }
 
+    /// Converts a receiver timestamp to the sender's clock.
+    pub fn to_remote(&self, local_us: u64) -> Option<u64> {
+        self.offset_us().map(|offset| (local_us as i64 + offset).max(0) as u64)
+    }
+
+    /// Sender clock minus receiver clock.
+    pub fn offset_us(&self) -> Option<i64> {
+        self.best().map(|e| e.offset_us)
+    }
+
     pub fn rtt_us(&self) -> Option<u64> {
         self.best().map(|e| e.rtt_us)
     }

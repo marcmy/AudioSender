@@ -1,6 +1,7 @@
 use crate::audio::capture;
 use crate::audio::types::FrameDuration;
 use crate::config::{AppMode, Config};
+use crate::gui::app::DeviceList;
 use crate::network::protocol::Codec;
 use crate::platform::startup;
 use eframe::egui::{self, Slider};
@@ -11,8 +12,14 @@ pub enum Outcome {
     Cancel,
 }
 
-/// Edits `c`. Shows the settings that matter in the current mode.
-pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode) -> Outcome {
+/// Edits `c`. Shows the settings that matter in the current mode. `outputs` are the output
+/// devices.
+pub fn show(
+    ctx: &egui::Context,
+    c: &mut Config,
+    mode: AppMode,
+    outputs: &mut DeviceList,
+) -> Outcome {
     let mut outcome = Outcome::Open;
     egui::Window::new("⚙ Settings")
         .collapsible(false)
@@ -20,7 +27,7 @@ pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode) -> Outcome {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             match mode {
-                AppMode::Server => sending(ui, c),
+                AppMode::Server => sending(ui, c, outputs),
                 AppMode::Client => receiving(ui, c),
             }
             ui.add_space(10.0);
@@ -39,7 +46,7 @@ pub fn show(ctx: &egui::Context, c: &mut Config, mode: AppMode) -> Outcome {
     outcome
 }
 
-fn sending(ui: &mut egui::Ui, c: &mut Config) {
+fn sending(ui: &mut egui::Ui, c: &mut Config, outputs: &mut DeviceList) {
     ui.label("Server Name:");
     ui.text_edit_singleline(&mut c.server_name);
     ui.small("Used from the next start on.");
@@ -68,6 +75,18 @@ fn sending(ui: &mut egui::Ui, c: &mut Config) {
         }
     });
     ui.small("Windows delivers sound every 10 ms, so shorter packets gain little.");
+    ui.add_space(8.0);
+
+    ui.checkbox(&mut c.play_microphone, "Play microphones that receivers send");
+    ui.add_enabled_ui(c.play_microphone, |ui| {
+        // Looks for devices again when opened, like the lists in the main window.
+        let cable = "VB-CABLE (found automatically)";
+        outputs.combo(ui, "microphone_output", cable, &mut c.microphone_output);
+    });
+    ui.small(
+        "Games and chat programs then record it from \"CABLE Output\". \
+         VB-CABLE is free from vb-audio.com.",
+    );
 }
 
 fn receiving(ui: &mut egui::Ui, c: &mut Config) {
